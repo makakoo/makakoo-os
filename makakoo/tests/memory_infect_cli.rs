@@ -5,6 +5,12 @@
 //! Every test uses isolated temporary `HOME`, `MAKAKOO_HOME`, and `PATH`
 //! directories and clears host override env vars so the real user environment
 //! is never read or modified.
+//!
+//! Unix-only: on Windows `dirs::home_dir()` resolves the profile through the
+//! Known Folder API and ignores `HOME`/`USERPROFILE`, so the CLI cannot be
+//! sandboxed and would touch the runner's real profile. Windows path rendering
+//! stays covered by the unit tests in `src/infect/{pointer,slots}.rs`.
+#![cfg(unix)]
 
 use std::collections::BTreeMap;
 use std::fs;
