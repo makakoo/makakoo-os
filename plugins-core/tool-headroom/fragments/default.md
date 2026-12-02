@@ -1,13 +1,11 @@
 <!-- makakoo:fragment:headroom -->
-## Headroom — tool/MCP context compression (default available)
+## Headroom — compress shell output before it reaches chat
 
-Makakoo fresh installs include Headroom (`headroom-ai[mcp]`) for large tool outputs and MCP retrieval. When the host exposes Headroom MCP tools, use them for bulky logs, JSON, diffs, grep output, web text, and repeated structural data:
-
-- `headroom_compress` — compress noisy bulk output and keep a retrieval marker.
-- `headroom_retrieve` — fetch exact original content when details matter.
-- `headroom_stats` — inspect savings/context pressure.
-
-Hard boundaries: never compress secrets, destructive confirmations, safety-critical commands, exact patches, or final publish/send prose. Preserve exact error lines, commands, paths, hashes, versions, and IDs before compressing surrounding noise.
-
-If Headroom MCP is missing, run `headroom mcp install` after installing `headroom-ai[mcp]`, then restart the CLI session.
+- Bulky output (~40+ lines of logs, diffs, JSON, or test output): narrow first with `rg`, `grep -a`, `tail`, or `sed -n`.
+- Still bulky? Pipe the narrowed output to `headroom compress` (or a local wrapper such as `hr` when one is on PATH).
+- Keep the hash. Use `headroom retrieve <hash>` only when exact detail matters.
+- MCP: `headroom_retrieve` and `headroom_stats` only. Never paste bulk into `headroom_compress`; the echo costs more tokens than compression saves.
+- Never compress secrets, exact patches to apply, destructive confirmations, safety-critical commands, or final publish/send text.
+- Keep error lines, commands, paths, hashes, versions, and IDs verbatim.
+- Missing `headroom`? Run this plugin's installer (`makakoo plugin install --core tool-headroom`), then restart the CLI session.
 <!-- makakoo:fragment:headroom-end -->
