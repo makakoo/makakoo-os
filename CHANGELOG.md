@@ -8,6 +8,22 @@ Entries are added on every tagged release. The GitHub Release workflow at
 via `generate_release_notes: true` — this file is the curated long-form
 complement, focused on user-visible changes and migration notes.
 
+## [Unreleased]
+
+### Added
+
+- **Confined, host-scoped memory-only infect (`makakoo infect --memory-only --host <id>`).**
+  - Added repeatable `--host <id>` (`codex`, `claude`, `gemini`, `opencode`) alongside `--memory-only` on `makakoo infect`, `makakoo uninfect`, and `makakoo infect --memory-only --verify` (with optional `--json`).
+  - Memory-only mode writes strictly a persona-free shared-memory pointer block (`<!-- makakoo:infect-memory START v1 -->` for Markdown slots, `[makakoo:infect-memory v1]` in OpenCode's `instructions` array) with no Harvey persona rules, GYM hooks, skill or memory symlinks, extension host writes, MCP registrations, or orphan cleanup. Absent hosts and hosts not named on `--host` are never created or modified.
+  - Added durable host revocations and an ownership ledger at `$MAKAKOO_HOME/state/memory-infect.json` (mode `0600`, atomic write, `schemaVersion: 1`, fail-closed on malformed or newer schemas). `makakoo uninfect --memory-only --host <id>` records a durable revocation honored by `makakoo infect --global`, drift audits, and `plugins-core/watchdog-infect/watchdog.py` across relaunches until an explicit `makakoo infect --memory-only --host <id>` clears it.
+  - Added surgical text-span editing for Markdown and OpenCode JSON slots (no whole-file JSON re-serialization), per-resolved-file locking with `create_new` and race-safe dead-owner recovery, hash-only `pendingOp` crash recovery, and ownership-safe undo (byte-exact round-trip on untouched files, preservation of user edits elsewhere, and conflict refusal without modifying user-edited owned blocks).
+  - Enforced CW-0.3 §3 fail-closed refusals for malformed JSON, TOML, and Markdown markers, non-regular files (directories, FIFOs, sockets), dangling symlinks, and symlinks resolving outside approved host roots.
+  - Unified OpenCode config path resolution to follow `OPENCODE_CONFIG` → `OPENCODE_HOME` → `XDG_CONFIG_HOME/opencode` → `~/.config/opencode`.
+
+### Fixed
+
+- Removed the hardcoded user-specific Claude project memory path from `makakoo/src/infect/mcp/target.rs`; Claude's memory path is now derived dynamically from the resolved `$MAKAKOO_HOME`.
+
 ## [0.4.2] - 2026-11-25
 
 ### Added

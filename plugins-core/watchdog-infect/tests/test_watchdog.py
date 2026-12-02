@@ -221,3 +221,114 @@ def test_summarise_drift_counts_issues_and_targets():
     assert len(desc) == 2  # claude is clean, not in desc
     assert "cursor (mcp-stale-command)" in desc
     assert any("vibe" in d and "memory-symlink-broken" in d for d in desc)
+
+
+# --- CW-4.1: Durable memory revocations ------------------------------
+
+
+def _write_revocations(home: Path, hosts: list[str], schema_version: int = 1) -> Path:
+    state_dir = home / "state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    path = state_dir / "memory-infect.json"
+    payload = {
+        "schemaVersion": schema_version,
+        "revocations": {
+            h: {"revokedAt": "2026-12-02T12:00:00Z", "reason": "uninfect-memory-only"}
+            for h in hosts
+        },
+        "entries": [],
+        "pendingOps": [],
+    }
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    return path
+
+
+def test_revoked_host_memory_drift_is_ignored_without_healing(fake_home, journal_after, monkeypatch):
+    _write_revocations(fake_home, ["codex"])
+    calls = []
+
+    def fake_run(_mk, *args):
+        calls.append(args)
+        return _cp(
+            _dirty_payload({
+                "codex": ["bootstrap-missing", "memory-symlink-broken"],
+                "claude": [],
+            }),
+            1,
+        )
+
+    monkeypatch.setattr(watchdog, "run_makakoo", fake_run)
+    code = watchdog.tick("/fake/makakoo")
+    assert code == 0
+    assert journal_after() == ""
+    assert calls == [("infect", "--verify", "--json")], (
+        "watchdog must not run infect --global when only a revoked host has memory drift"
+    )
+
+
+def test_revoked_host_persists_across_relaunch_while_other_hosts_still_heal(
+    fake_home, journal_after, monkeypatch
+):
+    _write_revocations(fake_home, ["codex"])
+    calls = []
+    sequence = [
+        _cp(
+            _dirty_payload({
+                "codex": ["bootstrap-missing"],
+                "claude": ["bootstrap-missing"],
+            }),
+            1,
+        ),
+        _cp("healed claude\n", 0),
+        _cp(
+            _dirty_payload({
+                "codex": ["bootstrap-missing"],
+                "claude": [],
+            }),
+            1,
+        ),
+    ]
+
+    def fake_run(_mk, *args):
+        calls.append(args)
+        return sequence.pop(0)
+
+    monkeypatch.setattr(watchdog, "run_makakoo", fake_run)
+
+    # First tick heals claude while ignoring codex's revoked memory drift.
+    code1 = watchdog.tick("/fake/makakoo")
+    assert code1 == 0
+    assert calls[1] == ("infect", "--global")
+    entry = journal_after()
+    assert "claude (bootstrap-missing)" in entry
+    assert "codex" not in entry
+    assert "Post-heal verify: clean" in entry
+
+    # Simulated relaunch: fresh tick re-reads state from disk; codex still skipped.
+    calls.clear()
+    monkeypatch.setattr(
+        watchdog,
+        "run_makakoo",
+        lambda _mk, *args: (
+            calls.append(args)
+            or _cp(_dirty_payload({"codex": ["bootstrap-missing"], "claude": []}), 1)
+        ),
+    )
+    code2 = watchdog.tick("/fake/makakoo")
+    assert code2 == 0
+    assert calls == [("infect", "--verify", "--json")]
+
+
+def test_corrupt_or_unknown_revocation_state_fails_closed(fake_home, journal_after, monkeypatch):
+    _write_revocations(fake_home, ["codex"], schema_version=99)
+    calls = []
+
+    def fake_run(_mk, *args):
+        calls.append(args)
+        return _cp(_clean_payload(), 0)
+
+    monkeypatch.setattr(watchdog, "run_makakoo", fake_run)
+    code = watchdog.tick("/fake/makakoo")
+    assert code == 2
+    assert calls == [], "watchdog must fail closed and never invoke makakoo on unknown state schema"
+    assert "revocation state error" in journal_after()

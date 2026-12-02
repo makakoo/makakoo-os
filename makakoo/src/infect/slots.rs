@@ -46,6 +46,61 @@ pub const JSON_TAG_PREFIX: &str = "[harvey:infect-global v12]";
 /// the opencode `instructions` array to locate the prior bootstrap.
 pub const JSON_TAG_FINGERPRINT: &str = "[harvey:infect-global";
 
+/// Marker version used by confined `--memory-only` infect blocks.
+pub const MEMORY_BLOCK_VERSION: &str = "1";
+
+/// Start marker written to markdown slots by `makakoo infect --memory-only`.
+pub const MEMORY_BLOCK_START: &str = "<!-- makakoo:infect-memory START v1 -->";
+
+/// End marker written to markdown slots by `makakoo infect --memory-only`.
+pub const MEMORY_BLOCK_END: &str = "<!-- makakoo:infect-memory END -->";
+
+/// Ledger block identifier for markdown memory-only slots.
+pub const MEMORY_MARKDOWN_BLOCK_ID: &str = "block:makakoo:infect-memory";
+
+/// Tag prefix for OpenCode `/instructions` entries written by `--memory-only`.
+pub const MEMORY_JSON_TAG_PREFIX: &str = "[makakoo:infect-memory v1]";
+
+/// Fingerprint prefix used to locate memory-only OpenCode entries.
+pub const MEMORY_JSON_TAG_FINGERPRINT: &str = "[makakoo:infect-memory";
+
+/// Ledger entry key for OpenCode JSON memory-only slots.
+pub const MEMORY_OPENCODE_BLOCK_ID: &str = "/instructions[tag=makakoo:infect-memory]";
+
+/// Expand a leading `~/` against an explicit `home` directory without
+/// reading process-global environment variables.
+pub fn expand_tilde_against(path: &std::path::Path, home: &std::path::Path) -> PathBuf {
+    if let Some(s) = path.to_str() {
+        if s == "~" {
+            return home.to_path_buf();
+        }
+        if let Some(rest) = s.strip_prefix("~/") {
+            return home.join(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Resolve the OpenCode config file path following the unified precedence:
+/// `OPENCODE_CONFIG` -> `OPENCODE_HOME` -> `XDG_CONFIG_HOME/opencode` -> `~/.config/opencode`.
+pub fn resolve_opencode_config_path(
+    home: &std::path::Path,
+    opencode_config: Option<&std::path::Path>,
+    opencode_home: Option<&std::path::Path>,
+    xdg_config_home: Option<&std::path::Path>,
+) -> PathBuf {
+    if let Some(cfg) = opencode_config.filter(|p| !p.as_os_str().is_empty()) {
+        return expand_tilde_against(cfg, home);
+    }
+    if let Some(oc_home) = opencode_home.filter(|p| !p.as_os_str().is_empty()) {
+        return expand_tilde_against(oc_home, home).join("opencode.json");
+    }
+    if let Some(xdg) = xdg_config_home.filter(|p| !p.as_os_str().is_empty() && p.is_absolute()) {
+        return xdg.join("opencode").join("opencode.json");
+    }
+    home.join(".config").join("opencode").join("opencode.json")
+}
+
 /// How a slot serializes the bootstrap on disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SlotFormat {
@@ -221,5 +276,36 @@ mod tests {
             .expect("codex slot must exist");
         assert_eq!(codex.rel_path, "AGENTS.md");
         assert!(matches!(codex.format, SlotFormat::Markdown));
+    }
+
+    #[test]
+    fn opencode_path_resolution_follows_precedence() {
+        use std::path::Path;
+        let home = Path::new("/tmp/test-home");
+        let xdg = Path::new("/tmp/xdg");
+        let oc_home = Path::new("/tmp/oc-home");
+        let oc_cfg = Path::new("/tmp/custom/oc.json");
+
+        assert_eq!(
+            resolve_opencode_config_path(home, Some(oc_cfg), Some(oc_home), Some(xdg)),
+            PathBuf::from("/tmp/custom/oc.json")
+        );
+        assert_eq!(
+            resolve_opencode_config_path(home, None, Some(oc_home), Some(xdg)),
+            PathBuf::from("/tmp/oc-home/opencode.json")
+        );
+        assert_eq!(
+            resolve_opencode_config_path(home, None, None, Some(xdg)),
+            PathBuf::from("/tmp/xdg/opencode/opencode.json")
+        );
+        // Relative XDG_CONFIG_HOME is ignored per XDG Base Directory Specification.
+        assert_eq!(
+            resolve_opencode_config_path(home, None, None, Some(Path::new("relative/xdg"))),
+            PathBuf::from("/tmp/test-home/.config/opencode/opencode.json")
+        );
+        assert_eq!(
+            resolve_opencode_config_path(home, None, None, None),
+            PathBuf::from("/tmp/test-home/.config/opencode/opencode.json")
+        );
     }
 }

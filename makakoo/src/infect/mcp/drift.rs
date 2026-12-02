@@ -125,10 +125,16 @@ pub fn audit(
         ..Default::default()
     };
 
+    let revoked_memory = crate::infect::memory::state::load_revoked_hosts(makakoo_home)
+        .map(|set| set.contains(&target.short_name().to_ascii_lowercase()))
+        .unwrap_or(false);
+
     // -- Bootstrap presence --------------------------------------------
-    let bootstrap = home.join(target.bootstrap_rel_path());
-    if !bootstrap.exists() || !contains_bootstrap_marker(&bootstrap) {
-        r.bootstrap_missing = true;
+    if !revoked_memory {
+        let bootstrap = home.join(target.bootstrap_rel_path());
+        if !bootstrap.exists() || !contains_bootstrap_marker(&bootstrap) {
+            r.bootstrap_missing = true;
+        }
     }
 
     // -- MCP entry -----------------------------------------------------
@@ -136,7 +142,7 @@ pub fn audit(
     if !mcp_path.exists() {
         r.mcp_missing = true;
     } else {
-        match check_mcp_entry(home, &target, spec) {
+        match check_mcp_entry(home, makakoo_home, &target, spec) {
             McpEntryStatus::Missing => r.mcp_missing = true,
             McpEntryStatus::StaleCommand => r.mcp_stale_path = true,
             McpEntryStatus::StaleEnv => r.mcp_stale_env = true,
@@ -145,24 +151,25 @@ pub fn audit(
     }
 
     // -- Memory symlink ------------------------------------------------
-    if let Some(rel) = target.memory_rel_path() {
-        let mempath = home.join(rel);
-        let canonical = makakoo_home.join("data").join("auto-memory");
-        match symlink_status(&mempath, &canonical) {
-            SymlinkStatus::Missing => {} // intentionally not present
-            SymlinkStatus::BrokenOrAbsent => r.memory_broken = true,
-            SymlinkStatus::WrongTarget => r.memory_wrong_target = true,
-            SymlinkStatus::Ok => {}
-        }
-        // Recursive child symlink inside the canonical dir.
-        let recursive = canonical.join("auto-memory");
-        if recursive.is_symlink()
-            || recursive.exists()
-                && fs::symlink_metadata(&recursive)
-                    .map(|m| m.file_type().is_symlink())
-                    .unwrap_or(false)
-        {
-            r.recursive_symlink_in_memory = true;
+    if !revoked_memory {
+        if let Some(mempath) = target.memory_path_for_home(home, makakoo_home) {
+            let canonical = makakoo_home.join("data").join("auto-memory");
+            match symlink_status(&mempath, &canonical) {
+                SymlinkStatus::Missing => {} // intentionally not present
+                SymlinkStatus::BrokenOrAbsent => r.memory_broken = true,
+                SymlinkStatus::WrongTarget => r.memory_wrong_target = true,
+                SymlinkStatus::Ok => {}
+            }
+            // Recursive child symlink inside the canonical dir.
+            let recursive = canonical.join("auto-memory");
+            if recursive.is_symlink()
+                || recursive.exists()
+                    && fs::symlink_metadata(&recursive)
+                        .map(|m| m.file_type().is_symlink())
+                        .unwrap_or(false)
+            {
+                r.recursive_symlink_in_memory = true;
+            }
         }
     }
 
@@ -233,9 +240,12 @@ pub fn repair_symlinks(
         }
     }
 
-    if drift.memory_broken || drift.memory_wrong_target {
-        if let Some(rel) = target.memory_rel_path() {
-            let mempath = home.join(rel);
+    let revoked_memory = crate::infect::memory::state::load_revoked_hosts(makakoo_home)
+        .map(|set| set.contains(&target.short_name().to_ascii_lowercase()))
+        .unwrap_or(true);
+
+    if !revoked_memory && (drift.memory_broken || drift.memory_wrong_target) {
+        if let Some(mempath) = target.memory_path_for_home(home, makakoo_home) {
             let canonical = makakoo_home.join("data").join("auto-memory");
             if let Err(e) = recreate_symlink(&mempath, &canonical) {
                 actions.push(format!(
@@ -292,13 +302,14 @@ enum McpEntryStatus {
 /// matches `spec`. Reuses the adapter's sync function in dry-run mode
 /// for the source of truth — that way the audit + the repair use the
 /// same comparison logic and can never disagree.
-fn check_mcp_entry(home: &Path, target: &McpTarget, spec: &McpServerSpec) -> McpEntryStatus {
+fn check_mcp_entry(
+    home: &Path,
+    makakoo_home: &Path,
+    target: &McpTarget,
+    spec: &McpServerSpec,
+) -> McpEntryStatus {
     use crate::infect::mcp::{ChangeKind, SyncOutcome};
-    // Drift uses sync in dry-run mode as the comparison oracle, so
-    // pass the same makakoo_home that prod uses. Resolve via the
-    // platform helper since drift doesn't have it plumbed in.
-    let makakoo_home = makakoo_core::platform::makakoo_home();
-    let outcome = crate::infect::mcp::sync_one(home, &makakoo_home, target, spec, true);
+    let outcome = crate::infect::mcp::sync_one(home, makakoo_home, target, spec, true);
     match outcome {
         SyncOutcome::Unchanged => McpEntryStatus::Ok,
         SyncOutcome::WouldChange {
@@ -382,7 +393,7 @@ fn recreate_symlink(path: &Path, canonical: &Path) -> std::io::Result<()> {
 
 fn contains_bootstrap_marker(path: &Path) -> bool {
     fs::read_to_string(path)
-        .map(|s| s.contains("harvey:infect-global"))
+        .map(|s| s.contains("harvey:infect-global") || s.contains("makakoo:infect-memory"))
         .unwrap_or(false)
 }
 
@@ -451,7 +462,9 @@ mod tests {
         // Memory symlink to canonical.
         let canonical = dir.path().join("data").join("auto-memory");
         fs::create_dir_all(&canonical).unwrap();
-        let mempath = dir.path().join(McpTarget::Vibe.memory_rel_path().unwrap());
+        let mempath = McpTarget::Vibe
+            .memory_path_for_home(dir.path(), dir.path())
+            .unwrap();
         std::os::unix::fs::symlink(&canonical, &mempath).unwrap();
         // Skills canonical.
         let skills_canonical = dir.path().join("skills-shared");
@@ -487,7 +500,9 @@ mod tests {
         let recursive = canonical.join("auto-memory");
         std::os::unix::fs::symlink(&canonical, &recursive).unwrap();
         // Need memory symlink set up so the audit visits the canonical dir.
-        let mempath = dir.path().join(McpTarget::Vibe.memory_rel_path().unwrap());
+        let mempath = McpTarget::Vibe
+            .memory_path_for_home(dir.path(), dir.path())
+            .unwrap();
         fs::create_dir_all(mempath.parent().unwrap()).unwrap();
         std::os::unix::fs::symlink(&canonical, &mempath).unwrap();
 
