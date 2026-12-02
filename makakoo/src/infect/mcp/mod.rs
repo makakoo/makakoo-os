@@ -304,9 +304,17 @@ pub fn sync_one(
     let path = target.config_path_for_home(home);
     // Codex is the only built-in whose bootstrap must be wired via
     // `model_instructions_file` (see note in sync_one_at); everything
-    // else passes None.
+    // else passes None. Skip `model_instructions_file` if the host has a
+    // durable memory revocation (or fail closed if revocation state is unreadable).
     let mif = if matches!(target.format(), McpFormat::TomlInlineTable) {
-        Some(crate::infect::canonical_bootstrap_path(makakoo_home))
+        let revoked = crate::infect::memory::state::load_revoked_hosts(makakoo_home)
+            .map(|set| set.contains(&target.short_name().to_ascii_lowercase()))
+            .unwrap_or(true);
+        if revoked {
+            None
+        } else {
+            Some(crate::infect::canonical_bootstrap_path(makakoo_home))
+        }
     } else {
         None
     };

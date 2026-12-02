@@ -160,6 +160,8 @@ pub async fn dispatch(cmd: Commands, ctx: &CliContext) -> anyhow::Result<i32> {
             force_all,
             remove,
             ignore_derivatives,
+            memory_only,
+            host,
         } => {
             crate::infect::dispatch(crate::infect::InfectArgs {
                 global,
@@ -176,6 +178,8 @@ pub async fn dispatch(cmd: Commands, ctx: &CliContext) -> anyhow::Result<i32> {
                 force_all,
                 remove,
                 ignore_derivatives,
+                memory_only,
+                host,
             })
             .await
         }
@@ -186,9 +190,12 @@ pub async fn dispatch(cmd: Commands, ctx: &CliContext) -> anyhow::Result<i32> {
         cmd @ Commands::Install { .. } => install::dispatch(ctx, cmd).await,
         Commands::Migrate { dry_run } => migrate::run(ctx, dry_run).await,
         Commands::Completion { shell } => dispatch_completion(shell),
-        Commands::Uninfect { target, dry_run } => {
-            crate::infect::uninfect_global(target, dry_run).await
-        }
+        Commands::Uninfect {
+            target,
+            dry_run,
+            memory_only,
+            host,
+        } => crate::infect::dispatch_uninfect(target, dry_run, memory_only, host).await,
         Commands::Perms { cmd } => perms::run(ctx, cmd).await,
         Commands::Session { cmd } => session::run(ctx, cmd).await,
         Commands::Adapter { cmd } => adapter::run(ctx, cmd).await,

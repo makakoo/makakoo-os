@@ -24,6 +24,7 @@ pub mod ext;
 pub mod hooks;
 pub mod local;
 pub mod mcp;
+pub mod memory;
 pub mod pointer;
 pub mod renderer;
 pub mod slots;
@@ -224,17 +225,69 @@ pub struct InfectArgs {
     pub force_all: bool,
     pub remove: bool,
     pub ignore_derivatives: bool,
+    pub memory_only: bool,
+    pub host: Vec<String>,
 }
 
 /// Top-level CLI dispatcher for `makakoo infect`.
 ///
 /// Decision matrix:
+///   * `--memory-only`         → host-scoped memory pointer only (requires `--host`)
 ///   * `--local`               → project-scoped; mutually exclusive with others
 ///   * `--verify`              → audit-only across MCP + drift; exit 1 on drift
 ///   * `--verify --json`       → same audit but structured JSON stdout (watchdogs)
 ///   * `--mcp` (alone)         → write only MCP, skip bootstrap
 ///   * `--global` (or no flag) → write bootstrap AND MCP (default)
 pub async fn dispatch(args: InfectArgs) -> Result<i32> {
+    if !args.host.is_empty() && !args.memory_only {
+        eprintln!(
+            "error: --host requires --memory-only. \
+             Use --memory-only --host <id> for confined memory writes, or --target for legacy infect."
+        );
+        return Ok(2);
+    }
+    if args.memory_only {
+        if args.global
+            || args.mcp
+            || args.local
+            || args.deep
+            || args.repair
+            || !args.target.is_empty()
+        {
+            eprintln!(
+                "error: --memory-only cannot be combined with --global/--mcp/--local/--deep/--repair/--target."
+            );
+            return Ok(2);
+        }
+        if args.json && !args.verify {
+            eprintln!(
+                "error: --json only makes sense with --verify. \
+                 Use `makakoo infect --memory-only --verify --host <id> --json`."
+            );
+            return Ok(2);
+        }
+        let hosts = match memory::parse_hosts(&args.host) {
+            Ok(h) => h,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return Ok(2);
+            }
+        };
+        let env = memory::safe_fs::PathEnv::from_process_env()?;
+        if args.verify {
+            let report = memory::verify_memory_only(&env, &hosts)?;
+            if args.json {
+                println!("{}", serde_json::to_string(&report)?);
+            } else {
+                print!("{}", report.human_summary());
+            }
+            return Ok(if report.clean { 0 } else { 1 });
+        }
+        let report = memory::infect_memory_only(&env, &hosts, args.dry_run)?;
+        print!("{}", report.human_summary());
+        return Ok(if report.has_failures() { 1 } else { 0 });
+    }
+
     if args.local && (args.global || args.mcp || args.verify) {
         eprintln!(
             "error: --local is mutually exclusive with --global/--mcp/--verify. \
@@ -291,6 +344,10 @@ pub async fn dispatch(args: InfectArgs) -> Result<i32> {
     };
 
     let makakoo_home = makakoo_core::platform::makakoo_home();
+
+    // Fail closed if durable memory-infect revocation state is corrupt or uses
+    // an unknown newer schemaVersion so global repair never overrides revocations.
+    let revoked_hosts = memory::state::load_revoked_hosts(&makakoo_home)?;
 
     // Runtime-registered custom CLI hosts (config/cli_hosts.json). Loaded
     // once here and threaded into both the bootstrap pass and the MCP pass
@@ -429,8 +486,10 @@ pub async fn dispatch(args: InfectArgs) -> Result<i32> {
         let mut total_actions = 0usize;
         for d in &drifts {
             let target = d.target.expect("audit always sets target");
-            if d.memory_broken
-                || d.memory_wrong_target
+            let is_revoked = revoked_hosts.contains(&target.short_name().to_ascii_lowercase());
+            let memory_repair_needed =
+                !is_revoked && (d.memory_broken || d.memory_wrong_target);
+            if memory_repair_needed
                 || d.skills_broken
                 || d.skills_wrong_target
                 || d.recursive_symlink_in_memory
@@ -537,12 +596,16 @@ pub async fn run_with_home_and_body(
     let canonical = ensure_canonical_bootstrap(canonical_anchor, body, dry_run)?;
     let pointer_body = pointer::render_pointer_body(&canonical);
     let opencode_body = pointer::render_pointer_for_opencode(&canonical);
+    let revoked_hosts = memory::state::load_revoked_hosts(canonical_anchor)?;
 
     for slot in SLOTS {
         if let Some(filter) = target_filter {
             if !filter.iter().any(|t| t.eq_ignore_ascii_case(slot.name)) {
                 continue;
             }
+        }
+        if revoked_hosts.contains(&slot.name.to_ascii_lowercase()) {
+            continue;
         }
         let body_for_slot = match slot.format {
             slots::SlotFormat::OpencodeJson => opencode_body.as_str(),
@@ -577,6 +640,9 @@ pub async fn run_with_home_and_body(
                 continue;
             }
         }
+        if revoked_hosts.contains(&host.name.to_ascii_lowercase()) {
+            continue;
+        }
         report
             .results
             .push(custom::write_bootstrap(host, home, &pointer_body, dry_run));
@@ -586,7 +652,9 @@ pub async fn run_with_home_and_body(
     // marker block from those files so the user isn't left with a
     // stale harvey block in a file that no CLI reads. We do NOT delete
     // the file itself — the user may keep their own prose there.
-    cleanup_orphan_v11_slots(home, dry_run);
+    if !revoked_hosts.contains("codex") {
+        cleanup_orphan_v11_slots(home, dry_run);
+    }
 
     Ok(report)
 }
@@ -777,6 +845,40 @@ pub fn planned_paths(home: &Path) -> Vec<(&'static str, PathBuf)> {
         .iter()
         .map(|s: &CliSlot| (s.name, s.absolute(home)))
         .collect()
+}
+
+/// Top-level dispatcher for `makakoo uninfect`.
+pub async fn dispatch_uninfect(
+    target: Vec<String>,
+    dry_run: bool,
+    memory_only: bool,
+    host: Vec<String>,
+) -> Result<i32> {
+    if !host.is_empty() && !memory_only {
+        eprintln!(
+            "error: --host requires --memory-only. \
+             Use `makakoo uninfect --memory-only --host <id>` or `--target` for legacy uninfect."
+        );
+        return Ok(2);
+    }
+    if memory_only {
+        if !target.is_empty() {
+            eprintln!("error: --memory-only uses --host, not --target.");
+            return Ok(2);
+        }
+        let hosts = match memory::parse_hosts(&host) {
+            Ok(h) => h,
+            Err(e) => {
+                eprintln!("error: {e}");
+                return Ok(2);
+            }
+        };
+        let env = memory::safe_fs::PathEnv::from_process_env()?;
+        let report = memory::uninfect_memory_only(&env, &hosts, dry_run)?;
+        print!("{}", report.human_summary());
+        return Ok(if report.has_failures() { 1 } else { 0 });
+    }
+    uninfect_global(target, dry_run).await
 }
 
 /// Uninfect global CLI slots — strip the bootstrap block from every
@@ -1084,6 +1186,8 @@ mod tests {
             force_all: false,
             remove: false,
             ignore_derivatives: false,
+            memory_only: false,
+            host: vec![],
         })
         .await
         .unwrap();
@@ -1113,6 +1217,8 @@ mod tests {
             force_all: false,
             remove: false,
             ignore_derivatives: false,
+            memory_only: false,
+            host: vec![],
         })
         .await
         .unwrap();
@@ -1139,6 +1245,8 @@ mod tests {
             force_all: false,
             remove: false,
             ignore_derivatives: false,
+            memory_only: false,
+            host: vec![],
         })
         .await
         .unwrap();
@@ -1162,6 +1270,8 @@ mod tests {
             force_all: false,
             remove: false,
             ignore_derivatives: false,
+            memory_only: false,
+            host: vec![],
         })
         .await
         .unwrap();
