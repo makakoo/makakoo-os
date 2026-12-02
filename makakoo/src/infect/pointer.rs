@@ -68,9 +68,18 @@ pub fn render_pointer_for_opencode(canonical_path: &Path) -> String {
 /// Confined strictly to shared memory paths and query/sync commands — no
 /// persona rules, no MCP/hook instructions, and no hardcoded user paths.
 pub fn render_memory_only_pointer_body(makakoo_home: &Path) -> String {
-    let auto_memory = makakoo_home.join("data/auto-memory/MEMORY.md");
-    let journals = makakoo_home.join("data/Brain/journals/YYYY_MM_DD.md");
-    let pages = makakoo_home.join("data/Brain/pages/");
+    // Join one component at a time so Windows paths never mix separators.
+    let brain = makakoo_home.join("data").join("Brain");
+    let auto_memory = makakoo_home
+        .join("data")
+        .join("auto-memory")
+        .join("MEMORY.md");
+    let journals = brain.join("journals").join("YYYY_MM_DD.md");
+    let pages = format!(
+        "{}{}",
+        brain.join("pages").display(),
+        std::path::MAIN_SEPARATOR
+    );
     format!(
         "**Makakoo Shared Memory.** Cross-session shared memory is enabled for this CLI.\n\
          \n\
@@ -81,7 +90,7 @@ pub fn render_memory_only_pointer_body(makakoo_home: &Path) -> String {
          Managed by `makakoo infect --memory-only`. Removing this block stops future memory guidance without erasing saved memory files.",
         auto_memory.display(),
         journals.display(),
-        pages.display(),
+        pages,
     )
 }
 
@@ -89,15 +98,22 @@ pub fn render_memory_only_pointer_body(makakoo_home: &Path) -> String {
 /// `instructions` array. The `[makakoo:infect-memory v1]` tag prefix is
 /// prepended by the memory-only writer.
 pub fn render_memory_only_pointer_for_opencode(makakoo_home: &Path) -> String {
-    let auto_memory = makakoo_home.join("data/auto-memory/MEMORY.md");
-    let brain = makakoo_home.join("data/Brain/");
+    let auto_memory = makakoo_home
+        .join("data")
+        .join("auto-memory")
+        .join("MEMORY.md");
+    let brain = format!(
+        "{}{}",
+        makakoo_home.join("data").join("Brain").display(),
+        std::path::MAIN_SEPARATOR
+    );
     format!(
         "Makakoo Shared Memory. Read {} at session start for durable cross-session memory. \
          Brain journals and pages live under {} (journals/YYYY_MM_DD.md and pages/). \
          Use `makakoo search \"<topic>\"`, `makakoo query \"<question>\"`, and `makakoo sync` \
          to query or index updates. Managed by `makakoo infect --memory-only`.",
         auto_memory.display(),
-        brain.display(),
+        brain,
     )
 }
 
