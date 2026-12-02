@@ -146,11 +146,23 @@ mod tests {
 
         for text in [&md, &oc] {
             let lower = text.to_ascii_lowercase();
-            assert!(!lower.contains("harvey"), "persona leaked into memory-only pointer: {text}");
+            assert!(
+                !lower.contains("harvey"),
+                "persona leaked into memory-only pointer: {text}"
+            );
             assert!(!lower.contains("sycophancy"), "persona leaked: {text}");
-            assert!(!lower.contains("boss of all other agents"), "persona leaked: {text}");
-            assert!(!text.contains("/Users/"), "hardcoded /Users/ path leaked: {text}");
-            assert!(!lower.contains("sebastian"), "hardcoded username leaked: {text}");
+            assert!(
+                !lower.contains("boss of all other agents"),
+                "persona leaked: {text}"
+            );
+            assert!(
+                !text.contains("/Users/"),
+                "hardcoded /Users/ path leaked: {text}"
+            );
+            assert!(
+                !lower.contains("sebastian"),
+                "hardcoded username leaked: {text}"
+            );
             assert!(text.contains("/tmp/custom-makakoo/data/auto-memory/MEMORY.md"));
             assert!(text.contains("makakoo sync"));
         }

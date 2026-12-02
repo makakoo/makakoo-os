@@ -1,40 +1,44 @@
-//! Safe filesystem operations, host path resolution, approved-root confinement,
-//! and atomic mode-preserving writes for memory-only infect.
+//! Safe filesystem operations, host path resolution, per-host approved-root
+//! confinement, validated sibling temp files, and pre-commit verified atomic
+//! writes for memory-only infect.
 //!
-//! Enforces CW-0.3 §3 refusal rules:
+//! Enforces CW-0.3 §3 and CW-4.1 triage rules:
 //! - Reject non-regular files (directories, FIFOs, sockets, device nodes)
-//!   without ever blocking on open.
+//!   without ever blocking on open (`O_NOFOLLOW | O_NONBLOCK` + `fstat`).
 //! - Reject dangling symlinks and any leaf or parent symlink resolving outside
-//!   the host's approved roots or into forbidden system paths.
-//! - Preserve file permissions across atomic `create_new` temp + `fsync` +
-//!   `chmod` + `rename` writes.
+//!   the host's own approved roots / canonical slot path, into another host's
+//!   roots, or into forbidden system paths. `$HOME` as a whole is never a root.
+//! - Count a host present only if its CLI binary resolves locally OR its slot
+//!   directory is a real directory (not a regular file, not a dangling link).
+//! - Immediately before rename/unlink under the lock, re-resolve the target and
+//!   require `real_path == locked_path`, matching pre-write SHA-256, and matching
+//!   `(dev, ino)` identity; otherwise abort with no write.
 
 use std::ffi::OsString;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
 use sha2::{Digest, Sha256};
 
+use crate::infect::config_lock::new_uuid_v4;
 use crate::infect::slots::{
     expand_tilde_against, resolve_opencode_config_path, SlotFormat, MEMORY_MARKDOWN_BLOCK_ID,
     MEMORY_OPENCODE_BLOCK_ID,
 };
 
 #[cfg(unix)]
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
-static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-/// Hermetic snapshot of environment inputs needed to resolve host config paths
-/// and executable presence without touching process-global state in tests.
+/// Hermetic snapshot of environment inputs needed to resolve host config paths,
+/// HOME-scoped state/locks, and executable presence without reading global env
+/// vars in tests.
 #[derive(Debug, Clone)]
 pub struct PathEnv {
     pub home: PathBuf,
     pub makakoo_home: PathBuf,
+    pub xdg_state_home: Option<PathBuf>,
     pub codex_home: Option<PathBuf>,
     pub claude_config_dir: Option<PathBuf>,
     pub opencode_config: Option<PathBuf>,
@@ -51,6 +55,7 @@ impl PathEnv {
         Ok(Self {
             home,
             makakoo_home,
+            xdg_state_home: non_empty_env_path("XDG_STATE_HOME"),
             codex_home: non_empty_env_path("CODEX_HOME"),
             claude_config_dir: non_empty_env_path("CLAUDE_CONFIG_DIR"),
             opencode_config: non_empty_env_path("OPENCODE_CONFIG"),
@@ -60,12 +65,44 @@ impl PathEnv {
         })
     }
 
+    /// Build a `PathEnv` anchored at an explicit `home` and `makakoo_home`,
+    /// reading override env vars only when `home` matches process `$HOME`.
+    pub fn for_home(home: PathBuf, makakoo_home: PathBuf) -> Self {
+        let same_home = dirs::home_dir().as_deref() == Some(home.as_path());
+        if same_home {
+            Self {
+                home,
+                makakoo_home,
+                xdg_state_home: non_empty_env_path("XDG_STATE_HOME"),
+                codex_home: non_empty_env_path("CODEX_HOME"),
+                claude_config_dir: non_empty_env_path("CLAUDE_CONFIG_DIR"),
+                opencode_config: non_empty_env_path("OPENCODE_CONFIG"),
+                opencode_home: non_empty_env_path("OPENCODE_HOME"),
+                xdg_config_home: non_empty_env_path("XDG_CONFIG_HOME"),
+                path_var: std::env::var_os("PATH"),
+            }
+        } else {
+            Self {
+                home,
+                makakoo_home,
+                xdg_state_home: None,
+                codex_home: None,
+                claude_config_dir: None,
+                opencode_config: None,
+                opencode_home: None,
+                xdg_config_home: None,
+                path_var: None,
+            }
+        }
+    }
+
     /// Fully isolated environment for hermetic unit tests.
     #[cfg(test)]
     pub fn isolated(home: PathBuf, makakoo_home: PathBuf) -> Self {
         Self {
             home,
             makakoo_home,
+            xdg_state_home: None,
             codex_home: None,
             claude_config_dir: None,
             opencode_config: None,
@@ -73,6 +110,10 @@ impl PathEnv {
             xdg_config_home: None,
             path_var: None,
         }
+    }
+
+    pub fn xdg_state_home(&self) -> Option<&Path> {
+        self.xdg_state_home.as_deref()
     }
 }
 
@@ -89,6 +130,58 @@ pub enum MemoryHost {
     Claude,
     Gemini,
     OpenCode,
+}
+
+/// Per-host confinement scope: approved directories, approved exact canonical
+/// slot files, and forbidden roots belonging to other hosts.
+#[derive(Debug, Clone)]
+pub struct ApprovedScope {
+    pub dirs: Vec<PathBuf>,
+    pub exact_files: Vec<PathBuf>,
+    pub other_host_dirs: Vec<PathBuf>,
+    pub other_host_files: Vec<PathBuf>,
+}
+
+impl ApprovedScope {
+    pub fn check(&self, real_target: &Path) -> Result<()> {
+        if is_forbidden_system_path(real_target) {
+            bail!(
+                "refusing symlink/path into forbidden system location {}",
+                real_target.display()
+            );
+        }
+        if self
+            .other_host_dirs
+            .iter()
+            .any(|d| real_target.starts_with(d))
+            || self.other_host_files.iter().any(|f| real_target == f)
+        {
+            bail!(
+                "refusing path {} resolving into another host's approved roots",
+                real_target.display()
+            );
+        }
+        let in_exact = self.exact_files.iter().any(|f| real_target == f);
+        let in_dir = self.dirs.iter().any(|root| {
+            !is_forbidden_system_path(root) && real_target.starts_with(root) && real_target != root
+        });
+        if !in_exact && !in_dir {
+            let mut roots_desc: Vec<String> = self
+                .dirs
+                .iter()
+                .chain(self.exact_files.iter())
+                .map(|r| r.display().to_string())
+                .collect();
+            roots_desc.sort();
+            roots_desc.dedup();
+            bail!(
+                "refusing path {} outside approved roots [{}]",
+                real_target.display(),
+                roots_desc.join(", ")
+            );
+        }
+        Ok(())
+    }
 }
 
 impl MemoryHost {
@@ -166,89 +259,110 @@ impl MemoryHost {
         }
     }
 
-    /// Determine whether this host is present on the machine (either its
-    /// config surface/target exists on disk or its executable is on `PATH`).
+    /// Resolve Codex's `config.toml` path (used for read-only residual wiring checks).
+    pub fn codex_config_toml_path(env: &PathEnv) -> PathBuf {
+        let dir = env
+            .codex_home
+            .as_deref()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| expand_tilde_against(p, &env.home))
+            .unwrap_or_else(|| env.home.join(".codex"));
+        dir.join("config.toml")
+    }
+
+    /// Determine whether this host is present on the machine.
     ///
-    /// Uses `symlink_metadata` for filesystem checks so a broken symlink or
-    /// FIFO placed at the target path is NOT silently ignored as absent — it
-    /// proceeds into target validation and fails closed with an explicit
-    /// refusal.
+    /// A host counts as present only if:
+    /// - its CLI binary resolves locally on `PATH`, OR
+    /// - its slot directory is a real directory (not a regular file, not a
+    ///   dangling symlink).
+    ///
+    /// Note: For Claude/Gemini/OpenCode whose slot lives inside the slot
+    /// directory, a non-dangling symlink pointing to an existing directory
+    /// is also handed to [`resolve_safe_target`] so symlink escapes fail closed
+    /// with an explicit refusal rather than being silently ignored. For Codex,
+    /// whose slot is `~/AGENTS.md` (outside `~/.codex`), `~/.codex` must be a
+    /// real directory (`!is_symlink && is_dir`).
     pub fn is_present(&self, env: &PathEnv) -> bool {
-        let slot_path = self.resolve_slot_path(env);
-        if fs::symlink_metadata(&slot_path).is_ok() {
+        if find_executable_in_path(self.binary_name(), env.path_var.as_deref()).is_some() {
             return true;
         }
-        let config_dir_present = match self {
+        match self {
             MemoryHost::Codex => {
                 let codex_dir = env
                     .codex_home
                     .as_deref()
+                    .filter(|p| !p.as_os_str().is_empty())
                     .map(|p| expand_tilde_against(p, &env.home))
                     .unwrap_or_else(|| env.home.join(".codex"));
-                fs::symlink_metadata(&codex_dir).is_ok()
+                fs::symlink_metadata(&codex_dir)
+                    .map(|m| m.file_type().is_dir())
+                    .unwrap_or(false)
             }
             MemoryHost::Claude => {
                 let claude_dir = env
                     .claude_config_dir
                     .as_deref()
+                    .filter(|p| !p.as_os_str().is_empty())
                     .map(|p| expand_tilde_against(p, &env.home))
                     .unwrap_or_else(|| env.home.join(".claude"));
-                fs::symlink_metadata(&claude_dir).is_ok()
+                is_dir_or_live_dir_symlink(&claude_dir)
             }
-            MemoryHost::Gemini => fs::symlink_metadata(env.home.join(".gemini")).is_ok(),
+            MemoryHost::Gemini => is_dir_or_live_dir_symlink(&env.home.join(".gemini")),
             MemoryHost::OpenCode => {
                 if env
                     .opencode_config
                     .as_deref()
                     .is_some_and(|p| !p.as_os_str().is_empty())
                 {
-                    // Explicit OPENCODE_CONFIG points directly at a file (already
-                    // checked above); its parent may be a shared dir like /tmp.
-                    false
+                    let slot_path = self.resolve_slot_path(env);
+                    // Explicit OPENCODE_CONFIG points directly at a file: count
+                    // present only if that slot entry exists (including FIFO or
+                    // symlink so target validation fails closed on bad types).
+                    fs::symlink_metadata(&slot_path).is_ok()
                 } else if let Some(oc_home) = env
                     .opencode_home
                     .as_deref()
                     .filter(|p| !p.as_os_str().is_empty())
                 {
-                    fs::symlink_metadata(expand_tilde_against(oc_home, &env.home)).is_ok()
+                    is_dir_or_live_dir_symlink(&expand_tilde_against(oc_home, &env.home))
                 } else if let Some(xdg) = env
                     .xdg_config_home
                     .as_deref()
                     .filter(|p| !p.as_os_str().is_empty() && p.is_absolute())
                 {
-                    fs::symlink_metadata(xdg.join("opencode")).is_ok()
+                    is_dir_or_live_dir_symlink(&xdg.join("opencode"))
                 } else {
-                    fs::symlink_metadata(env.home.join(".config").join("opencode")).is_ok()
+                    is_dir_or_live_dir_symlink(&env.home.join(".config").join("opencode"))
                 }
             }
-        };
-        if config_dir_present {
-            return true;
         }
-        find_executable_in_path(self.binary_name(), env.path_var.as_deref()).is_some()
     }
 
-    /// Compute the approved real-path roots for this host (CW-0.3 §3).
-    ///
-    /// Notice we canonicalize `$HOME` (or the explicit env override anchor),
-    /// NOT the host's default dotdir, so a symlinked `~/.claude -> /tmp/evil`
-    /// resolves outside `<real_home>/.claude` and is refused.
-    pub fn approved_roots(&self, env: &PathEnv) -> Result<Vec<PathBuf>> {
-        let real_home = canonicalize_existing_prefix(&env.home)
-            .with_context(|| format!("cannot resolve $HOME {}", env.home.display()))?;
-
-        let mut roots = Vec::new();
+    /// Compute the host's own `(approved_dirs, approved_exact_files)` without
+    /// ever granting `$HOME` as a whole directory root.
+    fn own_roots_and_files(
+        &self,
+        env: &PathEnv,
+        real_home: &Path,
+    ) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+        let mut dirs = Vec::new();
+        let mut exact_files = Vec::new();
         match self {
             MemoryHost::Codex => {
-                roots.push(real_home);
+                // Codex approved roots: `$CODEX_HOME` or `~/.codex`, PLUS the
+                // exact home `~/AGENTS.md` slot file. `$HOME` is NOT a root.
                 if let Some(ch) = env
                     .codex_home
                     .as_deref()
                     .filter(|p| !p.as_os_str().is_empty())
                 {
                     let expanded = expand_tilde_against(ch, &env.home);
-                    roots.push(canonicalize_existing_prefix(&expanded)?);
+                    dirs.push(canonicalize_existing_prefix(&expanded)?);
+                } else {
+                    dirs.push(real_home.join(".codex"));
                 }
+                exact_files.push(real_home.join("AGENTS.md"));
             }
             MemoryHost::Claude => {
                 if let Some(cd) = env
@@ -257,13 +371,13 @@ impl MemoryHost {
                     .filter(|p| !p.as_os_str().is_empty())
                 {
                     let expanded = expand_tilde_against(cd, &env.home);
-                    roots.push(canonicalize_existing_prefix(&expanded)?);
+                    dirs.push(canonicalize_existing_prefix(&expanded)?);
                 } else {
-                    roots.push(real_home.join(".claude"));
+                    dirs.push(real_home.join(".claude"));
                 }
             }
             MemoryHost::Gemini => {
-                roots.push(real_home.join(".gemini"));
+                dirs.push(real_home.join(".gemini"));
             }
             MemoryHost::OpenCode => {
                 if let Some(cfg) = env
@@ -278,31 +392,109 @@ impl MemoryHost {
                             expanded.display()
                         )
                     })?;
-                    roots.push(canonicalize_existing_prefix(parent)?);
+                    let file_name = expanded.file_name().ok_or_else(|| {
+                        anyhow!("OPENCODE_CONFIG {} has no file name", expanded.display())
+                    })?;
+                    let real_parent = canonicalize_existing_prefix(parent)?;
+                    exact_files.push(real_parent.join(file_name));
+                    // Never promote `$HOME` itself into an OpenCode directory root.
+                    if real_parent != real_home {
+                        dirs.push(real_parent);
+                    }
                 } else if let Some(oc_home) = env
                     .opencode_home
                     .as_deref()
                     .filter(|p| !p.as_os_str().is_empty())
                 {
                     let expanded = expand_tilde_against(oc_home, &env.home);
-                    roots.push(canonicalize_existing_prefix(&expanded)?);
+                    dirs.push(canonicalize_existing_prefix(&expanded)?);
                 } else if let Some(xdg) = env
                     .xdg_config_home
                     .as_deref()
                     .filter(|p| !p.as_os_str().is_empty() && p.is_absolute())
                 {
                     let real_xdg = canonicalize_existing_prefix(xdg)?;
-                    roots.push(real_xdg.join("opencode"));
+                    dirs.push(real_xdg.join("opencode"));
                 } else {
-                    roots.push(real_home.join(".config").join("opencode"));
+                    dirs.push(real_home.join(".config").join("opencode"));
                 }
             }
         }
-        Ok(roots)
+        Ok((dirs, exact_files))
+    }
+
+    /// Compute the full confinement scope for this host, including exclusion
+    /// of every other host's roots and canonical slot paths.
+    pub fn approved_scope(&self, env: &PathEnv) -> Result<ApprovedScope> {
+        let real_home = canonicalize_existing_prefix(&env.home)
+            .with_context(|| format!("cannot resolve $HOME {}", env.home.display()))?;
+        let (dirs, exact_files) = self.own_roots_and_files(env, &real_home)?;
+
+        let mut other_host_dirs = Vec::new();
+        let mut other_host_files = Vec::new();
+        for &other in MemoryHost::ALL {
+            if other == *self {
+                continue;
+            }
+            // Always exclude other hosts' canonical default roots.
+            match other {
+                MemoryHost::Codex => {
+                    other_host_dirs.push(real_home.join(".codex"));
+                    other_host_files.push(real_home.join("AGENTS.md"));
+                }
+                MemoryHost::Claude => {
+                    other_host_dirs.push(real_home.join(".claude"));
+                }
+                MemoryHost::Gemini => {
+                    other_host_dirs.push(real_home.join(".gemini"));
+                }
+                MemoryHost::OpenCode => {
+                    other_host_dirs.push(real_home.join(".config").join("opencode"));
+                }
+            }
+            // Also exclude env-overridden roots for other hosts when resolvable.
+            if let Ok((o_dirs, o_files)) = other.own_roots_and_files(env, &real_home) {
+                other_host_dirs.extend(o_dirs);
+                other_host_files.extend(o_files);
+            }
+        }
+
+        Ok(ApprovedScope {
+            dirs,
+            exact_files,
+            other_host_dirs,
+            other_host_files,
+        })
     }
 }
 
-/// Result of resolving and validating a target file path against approved roots.
+fn is_dir_or_live_dir_symlink(path: &Path) -> bool {
+    match fs::metadata(path) {
+        Ok(meta) => meta.is_dir(),
+        Err(_) => false,
+    }
+}
+
+/// Platform inode identity for pre-commit verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileIdentity {
+    pub dev: u64,
+    pub ino: u64,
+}
+
+/// Snapshot of pre-commit expectations verified immediately before atomic
+/// rename or unlink under the shared per-file lock.
+#[derive(Debug, Clone)]
+pub struct PreCommitExpectation {
+    pub slot_path: PathBuf,
+    pub approved_scope: ApprovedScope,
+    pub locked_real_path: PathBuf,
+    /// `None` if target was absent when inspected; `Some((sha256, identity))`
+    /// if target existed.
+    pub expected_existing: Option<(String, Option<FileIdentity>)>,
+}
+
+/// Result of resolving and validating a target file path against an [`ApprovedScope`].
 #[derive(Debug, Clone)]
 pub enum SafeTarget {
     Existing { real_path: PathBuf, mode: u32 },
@@ -318,15 +510,9 @@ impl SafeTarget {
 }
 
 /// Resolve all parent and leaf symlinks on `target` and verify it is either a
-/// regular file or an absent path strictly inside `approved_roots` (and never
-/// inside a forbidden system directory).
-///
-/// Fails closed on:
-/// - FIFOs, sockets, directories, device nodes (checked without blocking open)
-/// - Dangling symlinks (at leaf or any ancestor)
-/// - Symlinks pointing outside `approved_roots` or into forbidden system roots
-/// - Unreadable paths (`EACCES` / `EPERM`)
-pub fn resolve_safe_target(target: &Path, approved_roots: &[PathBuf]) -> Result<SafeTarget> {
+/// regular file or an absent path strictly inside `scope` (and never inside
+/// another host's roots or a forbidden system directory).
+pub fn resolve_safe_target(target: &Path, scope: &ApprovedScope) -> Result<SafeTarget> {
     if !target.is_absolute() {
         bail!("refusing relative target path {}", target.display());
     }
@@ -356,7 +542,7 @@ pub fn resolve_safe_target(target: &Path, approved_roots: &[PathBuf]) -> Result<
                         target.display()
                     );
                 }
-                ensure_within_approved_roots(&real, approved_roots)?;
+                scope.check(&real)?;
                 return Ok(SafeTarget::Existing {
                     real_path: real,
                     mode: file_mode(&meta),
@@ -374,7 +560,7 @@ pub fn resolve_safe_target(target: &Path, approved_roots: &[PathBuf]) -> Result<
             if !meta.file_type().is_file() {
                 bail!("refusing non-regular file {}", real.display());
             }
-            ensure_within_approved_roots(&real, approved_roots)?;
+            scope.check(&real)?;
             Ok(SafeTarget::Existing {
                 real_path: real,
                 mode: file_mode(&meta),
@@ -382,7 +568,7 @@ pub fn resolve_safe_target(target: &Path, approved_roots: &[PathBuf]) -> Result<
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let real = resolve_missing_target_real_path(target)?;
-            ensure_within_approved_roots(&real, approved_roots)?;
+            scope.check(&real)?;
             Ok(SafeTarget::Missing { real_path: real })
         }
         Err(e) => bail!("cannot inspect target {}: {e}", target.display()),
@@ -430,13 +616,13 @@ fn resolve_missing_target_real_path(target: &Path) -> Result<PathBuf> {
                 return Ok(out);
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let name = cur.file_name().ok_or_else(|| {
-                    anyhow!("path {} has no existing ancestor", target.display())
-                })?;
+                let name = cur
+                    .file_name()
+                    .ok_or_else(|| anyhow!("path {} has no existing ancestor", target.display()))?;
                 missing_tail.push(name.to_os_string());
-                cur = cur.parent().ok_or_else(|| {
-                    anyhow!("path {} has no existing ancestor", target.display())
-                })?;
+                cur = cur
+                    .parent()
+                    .ok_or_else(|| anyhow!("path {} has no existing ancestor", target.display()))?;
             }
             Err(e) => bail!("cannot inspect ancestor {}: {e}", cur.display()),
         }
@@ -458,30 +644,6 @@ pub fn canonicalize_existing_prefix(path: &Path) -> Result<PathBuf> {
     }
 }
 
-fn ensure_within_approved_roots(real_target: &Path, approved_roots: &[PathBuf]) -> Result<()> {
-    if is_forbidden_system_path(real_target) {
-        bail!(
-            "refusing symlink/path into forbidden system location {}",
-            real_target.display()
-        );
-    }
-    let allowed = approved_roots.iter().any(|root| {
-        !is_forbidden_system_path(root) && real_target.starts_with(root) && real_target != root
-    });
-    if !allowed {
-        let roots_desc: Vec<String> = approved_roots
-            .iter()
-            .map(|r| r.display().to_string())
-            .collect();
-        bail!(
-            "refusing path {} outside approved roots [{}]",
-            real_target.display(),
-            roots_desc.join(", ")
-        );
-    }
-    Ok(())
-}
-
 fn is_forbidden_system_path(path: &Path) -> bool {
     const FORBIDDEN: &[&str] = &[
         "/etc",
@@ -498,8 +660,11 @@ fn is_forbidden_system_path(path: &Path) -> bool {
 }
 
 /// Read a regular file at `real_path` safely without following symlinks or
-/// blocking on a FIFO.
-pub fn read_regular_file_bytes(real_path: &Path) -> Result<Vec<u8>> {
+/// blocking on a FIFO, returning `(bytes, mode, Option<FileIdentity>)` from the
+/// same opened file descriptor.
+pub fn read_regular_file_with_identity(
+    real_path: &Path,
+) -> Result<(Vec<u8>, u32, Option<FileIdentity>)> {
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
@@ -515,55 +680,238 @@ pub fn read_regular_file_bytes(real_path: &Path) -> Result<Vec<u8>> {
     if !meta.file_type().is_file() {
         bail!("refusing non-regular file {}", real_path.display());
     }
+    let mode = file_mode(&meta);
+    let identity = file_identity(&meta);
     let mut buf = Vec::new();
     file.read_to_end(&mut buf)
         .with_context(|| format!("failed to read {}", real_path.display()))?;
-    Ok(buf)
+    Ok((buf, mode, identity))
 }
 
-/// Ensure a directory exists with owner-only (`0700`) permissions on Unix,
-/// refusing if the directory itself is a symlink.
-pub fn ensure_private_dir(dir: &Path) -> Result<()> {
-    if let Ok(meta) = fs::symlink_metadata(dir) {
-        if meta.file_type().is_symlink() {
-            bail!("refusing symlinked directory {}", dir.display());
-        }
-        if !meta.is_dir() {
-            bail!("expected directory at {}, found non-dir", dir.display());
-        }
-        return Ok(());
-    }
-    fs::create_dir_all(dir)
-        .with_context(|| format!("failed to create directory {}", dir.display()))?;
-    #[cfg(unix)]
-    {
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
-            .with_context(|| format!("failed to chmod 0700 {}", dir.display()))?;
-    }
-    Ok(())
+/// Read a regular file at `real_path` safely without following symlinks or
+/// blocking on a FIFO.
+pub fn read_regular_file_bytes(real_path: &Path) -> Result<Vec<u8>> {
+    let (bytes, _, _) = read_regular_file_with_identity(real_path)?;
+    Ok(bytes)
 }
 
-/// Generate a unique sibling temporary path next to `target`.
-pub fn next_sibling_tmp_path(target: &Path, tag: &str) -> Result<PathBuf> {
+/// Verify under the lock, immediately before commit (rename or unlink), that:
+/// 1. `slot_path` still resolves inside `approved_scope` to the exact
+///    `locked_real_path`;
+/// 2. the file's existence, `(dev, ino)` identity, and SHA-256 bytes still
+///    match what we inspected before staging.
+pub fn verify_pre_commit(expectation: &PreCommitExpectation) -> Result<()> {
+    let fresh = resolve_safe_target(&expectation.slot_path, &expectation.approved_scope)?;
+    if fresh.real_path() != expectation.locked_real_path {
+        bail!(
+            "refusing commit: target real path changed under lock (locked {}, now {})",
+            expectation.locked_real_path.display(),
+            fresh.real_path().display()
+        );
+    }
+    match (&expectation.expected_existing, &fresh) {
+        (None, SafeTarget::Missing { .. }) => {
+            if fs::symlink_metadata(&expectation.locked_real_path).is_ok() {
+                bail!(
+                    "refusing commit: target {} appeared concurrently before rename",
+                    expectation.locked_real_path.display()
+                );
+            }
+            Ok(())
+        }
+        (Some((expected_sha, expected_id)), SafeTarget::Existing { real_path, .. }) => {
+            let (fresh_bytes, _, fresh_id) = read_regular_file_with_identity(real_path)?;
+            if let (Some(exp), Some(cur)) = (expected_id, fresh_id) {
+                if *exp != cur {
+                    bail!(
+                        "refusing commit: target {} was replaced concurrently (inode changed from {:?} to {:?})",
+                        real_path.display(),
+                        exp,
+                        cur
+                    );
+                }
+            }
+            let fresh_sha = sha256_hex(&fresh_bytes);
+            if fresh_sha != *expected_sha {
+                bail!(
+                    "refusing commit: target {} was modified concurrently before rename (hash changed)",
+                    real_path.display()
+                );
+            }
+            Ok(())
+        }
+        (None, SafeTarget::Existing { real_path, .. }) => {
+            bail!(
+                "refusing commit: expected absent target {}, but file appeared concurrently",
+                real_path.display()
+            )
+        }
+        (Some(_), SafeTarget::Missing { real_path }) => {
+            bail!(
+                "refusing commit: expected existing target {}, but file disappeared concurrently",
+                real_path.display()
+            )
+        }
+    }
+}
+
+/// Generate a unique sibling temporary path next to `target` matching the
+/// exact validated naming pattern: `.<basename>.makakoo.<pid>.<uuid>.tmp`.
+pub fn next_sibling_tmp_path(target: &Path) -> Result<PathBuf> {
     let parent = target
         .parent()
         .ok_or_else(|| anyhow!("target {} has no parent directory", target.display()))?;
-    let count = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+    let basename = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| anyhow!("target {} has invalid UTF-8 file name", target.display()))?;
     Ok(parent.join(format!(
-        ".makakoo.{tag}.{}.{}.{}.tmp",
+        ".{basename}.makakoo.{}.{}.tmp",
         std::process::id(),
-        count,
-        nanos
+        new_uuid_v4()
     )))
 }
 
+/// Strictly validate that `tmp_path` is a sibling temp file belonging to
+/// `target_real_path` matching `.<basename>.makakoo.<pid>.<uuid>.tmp` and, if
+/// present on disk, is a regular file (never a symlink or special file).
+pub fn validate_pending_tmp_path(tmp_path: &Path, target_real_path: &Path) -> Result<()> {
+    if !tmp_path.is_absolute() {
+        bail!("refusing relative pending tmpPath {}", tmp_path.display());
+    }
+    if tmp_path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        bail!(
+            "refusing pending tmpPath with parent traversal {}",
+            tmp_path.display()
+        );
+    }
+
+    let tmp_parent = tmp_path
+        .parent()
+        .ok_or_else(|| anyhow!("pending tmpPath {} has no parent", tmp_path.display()))?;
+    let target_parent = target_real_path.parent().ok_or_else(|| {
+        anyhow!(
+            "target path {} has no parent directory",
+            target_real_path.display()
+        )
+    })?;
+
+    let tmp_parent_norm = canonicalize_existing_prefix(tmp_parent)?;
+    let target_parent_norm = canonicalize_existing_prefix(target_parent)?;
+    if tmp_parent_norm != target_parent_norm {
+        bail!(
+            "refusing pending tmpPath {} outside target directory {}",
+            tmp_path.display(),
+            target_parent_norm.display()
+        );
+    }
+
+    let target_basename = target_real_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| anyhow!("invalid target basename for {}", target_real_path.display()))?;
+    let tmp_name = tmp_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| anyhow!("invalid tmpPath basename for {}", tmp_path.display()))?;
+
+    let expected_prefix = format!(".{target_basename}.makakoo.");
+    let Some(rest) = tmp_name.strip_prefix(&expected_prefix) else {
+        bail!(
+            "refusing pending tmpPath {} not matching .{target_basename}.makakoo.<pid>.<uuid>.tmp",
+            tmp_path.display()
+        );
+    };
+    let Some(pid_and_uuid) = rest.strip_suffix(".tmp") else {
+        bail!(
+            "refusing pending tmpPath {} missing .tmp suffix",
+            tmp_path.display()
+        );
+    };
+    let Some((pid_part, uuid_part)) = pid_and_uuid.split_once('.') else {
+        bail!(
+            "refusing pending tmpPath {} with invalid <pid>.<uuid> segment",
+            tmp_path.display()
+        );
+    };
+    if pid_part.is_empty()
+        || !pid_part.bytes().all(|b| b.is_ascii_digit())
+        || pid_part.parse::<u32>().is_err()
+    {
+        bail!(
+            "refusing pending tmpPath {} with invalid pid segment '{}'",
+            tmp_path.display(),
+            pid_part
+        );
+    }
+    if !is_valid_uuid_hex(uuid_part) {
+        bail!(
+            "refusing pending tmpPath {} with invalid uuid segment '{}'",
+            tmp_path.display(),
+            uuid_part
+        );
+    }
+
+    match fs::symlink_metadata(tmp_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!("refusing symlinked pending tmpPath {}", tmp_path.display());
+            }
+            if !meta.file_type().is_file() {
+                bail!(
+                    "refusing non-regular pending tmpPath {}",
+                    tmp_path.display()
+                );
+            }
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => bail!("cannot inspect pending tmpPath {}: {e}", tmp_path.display()),
+    }
+}
+
+/// Validate `tmp_path` strictly and unlink it only if it exists as a regular
+/// sibling temp file. Never unlinks arbitrary paths or symlinks.
+pub fn safe_unlink_pending_tmp(tmp_path: &Path, target_real_path: &Path) -> Result<()> {
+    validate_pending_tmp_path(tmp_path, target_real_path)?;
+    match fs::symlink_metadata(tmp_path) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_file() => {
+            fs::remove_file(tmp_path).with_context(|| {
+                format!("failed to unlink pending temp file {}", tmp_path.display())
+            })?;
+            Ok(())
+        }
+        Ok(_) => bail!(
+            "refusing to unlink non-regular or symlinked pending tmpPath {}",
+            tmp_path.display()
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => bail!("cannot inspect pending tmpPath {}: {e}", tmp_path.display()),
+    }
+}
+
+fn is_valid_uuid_hex(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    for (i, &b) in bytes.iter().enumerate() {
+        if matches!(i, 8 | 13 | 18 | 23) {
+            if b != b'-' {
+                return false;
+            }
+        } else if !matches!(b, b'0'..=b'9' | b'a'..=b'f') {
+            return false;
+        }
+    }
+    true
+}
+
 /// Write `bytes` to `tmp_path` using `create_new` (`O_EXCL | O_NOFOLLOW`),
-/// `fsync`, and explicit `chmod` to `mode`. Does NOT rename yet so the caller
-/// can record a `pendingOp` before the atomic rename.
+/// `fsync`, and explicit `chmod` to `mode`.
 pub fn stage_atomic_temp_file(tmp_path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     if let Some(parent) = tmp_path.parent() {
         if let Ok(meta) = fs::symlink_metadata(parent) {
@@ -606,6 +954,10 @@ pub fn stage_atomic_temp_file(tmp_path: &Path, bytes: &[u8], mode: u32) -> Resul
                     )
                 })?;
         }
+        #[cfg(not(unix))]
+        {
+            let _ = mode;
+        }
         Ok(())
     })();
 
@@ -613,6 +965,43 @@ pub fn stage_atomic_temp_file(tmp_path: &Path, bytes: &[u8], mode: u32) -> Resul
         let _ = fs::remove_file(tmp_path);
         return Err(e);
     }
+    Ok(())
+}
+
+/// Complete a staged atomic write by re-verifying target real path, `(dev, ino)`,
+/// and pre-write SHA-256 immediately before renaming `tmp_path` onto `real_path`.
+pub fn commit_atomic_rename_verified(
+    tmp_path: &Path,
+    expectation: &PreCommitExpectation,
+    before_commit_hook: Option<&dyn Fn(&Path)>,
+) -> Result<()> {
+    if let Some(hook) = before_commit_hook {
+        hook(&expectation.locked_real_path);
+    }
+    if let Err(e) = verify_pre_commit(expectation) {
+        let _ = fs::remove_file(tmp_path);
+        return Err(e);
+    }
+    commit_atomic_rename(tmp_path, &expectation.locked_real_path)
+}
+
+/// Complete an unlink undo by re-verifying target real path, `(dev, ino)`, and
+/// pre-write SHA-256 immediately before calling `remove_file`.
+pub fn commit_unlink_verified(
+    expectation: &PreCommitExpectation,
+    before_commit_hook: Option<&dyn Fn(&Path)>,
+) -> Result<()> {
+    if let Some(hook) = before_commit_hook {
+        hook(&expectation.locked_real_path);
+    }
+    verify_pre_commit(expectation)?;
+    fs::remove_file(&expectation.locked_real_path).with_context(|| {
+        format!(
+            "failed to unlink {}",
+            expectation.locked_real_path.display()
+        )
+    })?;
+    sync_parent_dir(&expectation.locked_real_path);
     Ok(())
 }
 
@@ -644,7 +1033,7 @@ pub fn commit_atomic_rename(tmp_path: &Path, real_path: &Path) -> Result<()> {
 
 /// Convenience one-step atomic write (used for state files).
 pub fn atomic_write_bytes(real_path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
-    let tmp = next_sibling_tmp_path(real_path, "state")?;
+    let tmp = next_sibling_tmp_path(real_path)?;
     stage_atomic_temp_file(&tmp, bytes, mode)?;
     commit_atomic_rename(&tmp, real_path)
 }
@@ -652,9 +1041,13 @@ pub fn atomic_write_bytes(real_path: &Path, bytes: &[u8], mode: u32) -> Result<(
 fn sync_parent_dir(path: &Path) {
     #[cfg(unix)]
     if let Some(parent) = path.parent() {
-        if let Ok(dir) = File::open(parent) {
+        if let Ok(dir) = fs::File::open(parent) {
             let _ = dir.sync_all();
         }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
     }
 }
 
@@ -678,6 +1071,21 @@ fn file_mode(meta: &fs::Metadata) -> u32 {
     {
         let _ = meta;
         0o644
+    }
+}
+
+fn file_identity(meta: &fs::Metadata) -> Option<FileIdentity> {
+    #[cfg(unix)]
+    {
+        Some(FileIdentity {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
     }
 }
 
@@ -716,5 +1124,118 @@ fn is_executable_file(path: &Path) -> bool {
     #[cfg(not(unix))]
     {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn isolated_env() -> (TempDir, PathEnv) {
+        let tmp = TempDir::new().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let home = root.join("home");
+        let mh = root.join("makakoo");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&mh).unwrap();
+        (tmp, PathEnv::isolated(home, mh))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn codex_symlink_to_claude_or_arbitrary_home_file_is_refused() {
+        let (_tmp, env) = isolated_env();
+        fs::create_dir_all(env.home.join(".codex")).unwrap();
+        fs::create_dir_all(env.home.join(".claude")).unwrap();
+        let claude_md = env.home.join(".claude/CLAUDE.md");
+        fs::write(&claude_md, "# Claude secret\n").unwrap();
+
+        // Codex P1 #1 minimal case: ~/AGENTS.md -> ~/.claude/CLAUDE.md
+        let agents_md = env.home.join("AGENTS.md");
+        std::os::unix::fs::symlink(&claude_md, &agents_md).unwrap();
+        let scope = MemoryHost::Codex.approved_scope(&env).unwrap();
+        let err = resolve_safe_target(&agents_md, &scope).unwrap_err();
+        assert!(
+            err.to_string().contains("another host")
+                || err.to_string().contains("outside approved roots"),
+            "expected cross-host confinement refusal, got: {err}"
+        );
+
+        // ~/AGENTS.md -> ~/unrelated.md ($HOME as a whole must NOT be an approved root).
+        fs::remove_file(&agents_md).unwrap();
+        let unrelated = env.home.join("unrelated.md");
+        fs::write(&unrelated, "# Unrelated\n").unwrap();
+        std::os::unix::fs::symlink(&unrelated, &agents_md).unwrap();
+        let err2 = resolve_safe_target(&agents_md, &scope).unwrap_err();
+        assert!(
+            err2.to_string().contains("outside approved roots"),
+            "expected $HOME confinement refusal, got: {err2}"
+        );
+
+        // ~/AGENTS.md -> ~/.codex/my-agents.md IS inside Codex's own root.
+        fs::remove_file(&agents_md).unwrap();
+        let codex_inner = env.home.join(".codex/my-agents.md");
+        fs::write(&codex_inner, "# Codex\n").unwrap();
+        std::os::unix::fs::symlink(&codex_inner, &agents_md).unwrap();
+        assert!(resolve_safe_target(&agents_md, &scope).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn regular_file_or_dangling_link_dotdir_does_not_count_as_present() {
+        let (_tmp, env) = isolated_env();
+
+        // Codex P1 #1 minimal case: regular file ~/.codex without binary or slot.
+        fs::write(env.home.join(".codex"), "not a directory\n").unwrap();
+        assert!(!MemoryHost::Codex.is_present(&env));
+
+        // Dangling symlink ~/.codex.
+        fs::remove_file(env.home.join(".codex")).unwrap();
+        std::os::unix::fs::symlink(env.home.join("nonexistent-dir"), env.home.join(".codex"))
+            .unwrap();
+        assert!(!MemoryHost::Codex.is_present(&env));
+
+        // Regular file ~/.claude and dangling ~/.gemini.
+        fs::write(env.home.join(".claude"), "not a dir").unwrap();
+        assert!(!MemoryHost::Claude.is_present(&env));
+        std::os::unix::fs::symlink(env.home.join("missing"), env.home.join(".gemini")).unwrap();
+        assert!(!MemoryHost::Gemini.is_present(&env));
+
+        // Real directory ~/.codex counts as present.
+        fs::remove_file(env.home.join(".codex")).unwrap();
+        fs::create_dir_all(env.home.join(".codex")).unwrap();
+        assert!(MemoryHost::Codex.is_present(&env));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn validate_pending_tmp_path_rejects_unrelated_wrong_name_and_symlinks() {
+        let (_tmp, env) = isolated_env();
+        fs::create_dir_all(env.home.join(".claude")).unwrap();
+        let target = env.home.join(".claude/CLAUDE.md");
+        fs::write(&target, "ok").unwrap();
+
+        // Valid sibling temp path passes.
+        let good_tmp = next_sibling_tmp_path(&target).unwrap();
+        fs::write(&good_tmp, "staged").unwrap();
+        assert!(validate_pending_tmp_path(&good_tmp, &target).is_ok());
+
+        // Unrelated file in another dir is refused.
+        let victim = env.home.join("victim.txt");
+        fs::write(&victim, "keep").unwrap();
+        assert!(validate_pending_tmp_path(&victim, &target).is_err());
+
+        // Wrong filename in same dir (e.g. CLAUDE.leftover.tmp) is refused.
+        let bad_name = env.home.join(".claude/CLAUDE.leftover.tmp");
+        fs::write(&bad_name, "keep").unwrap();
+        assert!(validate_pending_tmp_path(&bad_name, &target).is_err());
+
+        // Symlink with matching name is refused and never unlinked.
+        let sym_tmp = next_sibling_tmp_path(&target).unwrap();
+        std::os::unix::fs::symlink(&victim, &sym_tmp).unwrap();
+        assert!(safe_unlink_pending_tmp(&sym_tmp, &target).is_err());
+        assert!(victim.exists());
+        assert!(fs::symlink_metadata(&sym_tmp).is_ok());
     }
 }

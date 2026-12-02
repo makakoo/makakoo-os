@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Result};
 
+pub mod config_lock;
 pub mod custom;
 pub mod ext;
 pub mod hooks;
@@ -191,11 +192,17 @@ pub fn format_verify_json_with_deep(
             .map(|d| {
                 let t = d.target.expect("audit always sets target");
                 let issues = d.issues_human();
-                serde_json::json!({
+                let mut item = serde_json::json!({
                     "name": t.short_name(),
                     "clean": issues.is_empty(),
                     "issues": issues,
-                })
+                });
+                if d.memory_revoked {
+                    item.as_object_mut()
+                        .expect("json object")
+                        .insert("revoked".to_string(), serde_json::Value::Bool(true));
+                }
+                item
             })
             .collect::<Vec<_>>(),
     });
@@ -252,10 +259,15 @@ pub async fn dispatch(args: InfectArgs) -> Result<i32> {
             || args.local
             || args.deep
             || args.repair
+            || args.remove
+            || args.dir.is_some()
+            || args.detect_installed_only
+            || args.force_all
+            || args.ignore_derivatives
             || !args.target.is_empty()
         {
             eprintln!(
-                "error: --memory-only cannot be combined with --global/--mcp/--local/--deep/--repair/--target."
+                "error: --memory-only cannot be combined with --global/--mcp/--local/--deep/--repair/--target/--remove/--dir/--detect-installed-only/--force-all/--ignore-derivatives."
             );
             return Ok(2);
         }
@@ -345,9 +357,9 @@ pub async fn dispatch(args: InfectArgs) -> Result<i32> {
 
     let makakoo_home = makakoo_core::platform::makakoo_home();
 
-    // Fail closed if durable memory-infect revocation state is corrupt or uses
-    // an unknown newer schemaVersion so global repair never overrides revocations.
-    let revoked_hosts = memory::state::load_revoked_hosts(&makakoo_home)?;
+    // Fail closed if durable HOME-scoped memory-infect revocation state is corrupt,
+    // incomplete, unreadable, or uses an unknown schemaVersion.
+    let revoked_hosts = memory::state::load_revoked_hosts_for_home(&home)?;
 
     // Runtime-registered custom CLI hosts (config/cli_hosts.json). Loaded
     // once here and threaded into both the bootstrap pass and the MCP pass
@@ -359,7 +371,7 @@ pub async fn dispatch(args: InfectArgs) -> Result<i32> {
         // With --deep, extend into per-project / workspace / worktree scopes.
         // Exits 1 if any drift detected (0 on clean, even after --repair).
         let spec = mcp::McpServerSpec::default_harvey(&makakoo_home, mcp_binary.as_deref());
-        let drifts = mcp::drift::audit_all(&home, &makakoo_home, &spec);
+        let drifts = mcp::drift::audit_all(&home, &makakoo_home, &spec)?;
         let shallow_dirty = drifts.iter().filter(|d| !d.is_clean()).count();
 
         let mut deep_report = if deep {
@@ -397,7 +409,15 @@ pub async fn dispatch(args: InfectArgs) -> Result<i32> {
             for d in &drifts {
                 let target = d.target.expect("audit always sets target");
                 let issues = d.issues_human();
-                if issues.is_empty() {
+                if d.memory_revoked && issues.is_empty() {
+                    println!("  {:<10} revoked", target.short_name());
+                } else if d.memory_revoked {
+                    println!(
+                        "  {:<10} drift: {} [revoked]",
+                        target.short_name(),
+                        issues.join(", ")
+                    );
+                } else if issues.is_empty() {
                     println!("  {:<10} clean", target.short_name());
                 } else {
                     println!("  {:<10} drift: {}", target.short_name(), issues.join(", "));
@@ -482,19 +502,18 @@ pub async fn dispatch(args: InfectArgs) -> Result<i32> {
     // broken — never recreates a working symlink.
     if !dry_run {
         let spec = mcp::McpServerSpec::default_harvey(&makakoo_home, mcp_binary.as_deref());
-        let drifts = mcp::drift::audit_all(&home, &makakoo_home, &spec);
+        let drifts = mcp::drift::audit_all(&home, &makakoo_home, &spec)?;
         let mut total_actions = 0usize;
         for d in &drifts {
             let target = d.target.expect("audit always sets target");
             let is_revoked = revoked_hosts.contains(&target.short_name().to_ascii_lowercase());
-            let memory_repair_needed =
-                !is_revoked && (d.memory_broken || d.memory_wrong_target);
+            let memory_repair_needed = !is_revoked && (d.memory_broken || d.memory_wrong_target);
             if memory_repair_needed
                 || d.skills_broken
                 || d.skills_wrong_target
                 || d.recursive_symlink_in_memory
             {
-                let actions = mcp::drift::repair_symlinks(&home, &makakoo_home, target, d);
+                let actions = mcp::drift::repair_symlinks(&home, &makakoo_home, target, d)?;
                 for a in &actions {
                     println!("  symlink-repair: {}", a);
                 }
@@ -573,6 +592,23 @@ pub async fn run_with_home_and_body(
     target_filter: Option<&[String]>,
     custom_hosts: &[CustomHost],
 ) -> Result<InfectReport> {
+    run_with_home_and_body_with_hook(home, body, dry_run, target_filter, custom_hosts, None).await
+}
+
+/// Hook invoked right before each global/custom slot acquires its shared lock.
+pub type BeforeSlotLockHook<'a> = &'a (dyn Fn(&str, &Path) + Send + Sync);
+
+/// Variant of [`run_with_home_and_body`] exposing a deterministic pre-lock hook
+/// so tests can inject a concurrent revocation race before each slot acquires
+/// its shared per-file lock.
+pub async fn run_with_home_and_body_with_hook(
+    home: &Path,
+    body: &str,
+    dry_run: bool,
+    target_filter: Option<&[String]>,
+    custom_hosts: &[CustomHost],
+    before_slot_lock: Option<BeforeSlotLockHook<'_>>,
+) -> Result<InfectReport> {
     let mut report = InfectReport {
         bootstrap_version: BLOCK_VERSION.to_string(),
         dry_run,
@@ -593,10 +629,15 @@ pub async fn run_with_home_and_body(
         // Tests: tmp-rooted slot path → keep canonical under tmp too.
         home
     };
+    let path_env =
+        memory::safe_fs::PathEnv::for_home(home.to_path_buf(), canonical_anchor.to_path_buf());
+    // Fail closed immediately on invalid HOME-scoped revocation state before
+    // writing anything (even canonical bootstrap).
+    let _ = memory::state::load_state_readonly(&path_env.home, path_env.xdg_state_home())?;
+
     let canonical = ensure_canonical_bootstrap(canonical_anchor, body, dry_run)?;
     let pointer_body = pointer::render_pointer_body(&canonical);
     let opencode_body = pointer::render_pointer_for_opencode(&canonical);
-    let revoked_hosts = memory::state::load_revoked_hosts(canonical_anchor)?;
 
     for slot in SLOTS {
         if let Some(filter) = target_filter {
@@ -604,8 +645,64 @@ pub async fn run_with_home_and_body(
                 continue;
             }
         }
-        if revoked_hosts.contains(&slot.name.to_ascii_lowercase()) {
+        let dest = slot.absolute(home);
+        if let Some(hook) = before_slot_lock {
+            hook(slot.name, &dest);
+        }
+        if dry_run {
+            if memory::is_write_revoked(&path_env, slot.name, &dest)? {
+                continue;
+            }
+            let body_for_slot = match slot.format {
+                slots::SlotFormat::OpencodeJson => opencode_body.as_str(),
+                slots::SlotFormat::Markdown | slots::SlotFormat::KimiYaml => pointer_body.as_str(),
+            };
+            report
+                .results
+                .push(write_bootstrap_to_slot(slot, body_for_slot, home, true));
             continue;
+        }
+        let canon_dest = match memory::safe_fs::canonicalize_existing_prefix(&dest) {
+            Ok(p) => p,
+            Err(e) => {
+                report.results.push(SlotWriteResult {
+                    slot_name: slot.name.into(),
+                    path: dest,
+                    status: SlotStatus::Error(e.to_string()),
+                    prior_version: None,
+                });
+                continue;
+            }
+        };
+        let _lock = match config_lock::ConfigFileLock::acquire_for_path(
+            &path_env.home,
+            path_env.xdg_state_home(),
+            &canon_dest,
+        ) {
+            Ok(l) => l,
+            Err(e) => {
+                report.results.push(SlotWriteResult {
+                    slot_name: slot.name.into(),
+                    path: dest,
+                    status: SlotStatus::Error(e.to_string()),
+                    prior_version: None,
+                });
+                continue;
+            }
+        };
+        // Re-check revocation by BOTH host name and resolved destination path INSIDE the lock!
+        match memory::is_write_revoked(&path_env, slot.name, &dest) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(e) => {
+                report.results.push(SlotWriteResult {
+                    slot_name: slot.name.into(),
+                    path: dest,
+                    status: SlotStatus::Error(e.to_string()),
+                    prior_version: None,
+                });
+                continue;
+            }
         }
         let body_for_slot = match slot.format {
             slots::SlotFormat::OpencodeJson => opencode_body.as_str(),
@@ -615,46 +712,131 @@ pub async fn run_with_home_and_body(
             // tucks it under `agent.system_prompt_args.ROLE_ADDITIONAL`.
             slots::SlotFormat::Markdown | slots::SlotFormat::KimiYaml => pointer_body.as_str(),
         };
-        let r = write_bootstrap_to_slot(slot, body_for_slot, home, dry_run);
+        let r = write_bootstrap_to_slot(slot, body_for_slot, home, false);
         report.results.push(r);
     }
 
     // Extension hosts (VSCode Copilot/Cline/Continue + JetBrains AI).
-    // Targets are resolved from the current machine's filesystem — we
-    // only write to a host if its config dir exists, so a user without
-    // VSCode or JetBrains isn't surprised by unexpected file creations.
-    // Extension hosts are markdown-style so they get the same pointer.
     for target in ext_targets_from(home) {
-        let r = ext::write_ext_host(&target, &pointer_body, dry_run);
-        report.results.push(r);
+        if let Some(hook) = before_slot_lock {
+            hook(target.kind.slot_name(), &target.path);
+        }
+        if dry_run {
+            if memory::is_write_revoked(&path_env, target.kind.slot_name(), &target.path)? {
+                continue;
+            }
+            report
+                .results
+                .push(ext::write_ext_host(&target, &pointer_body, true));
+            continue;
+        }
+        if let Ok(canon_dest) = memory::safe_fs::canonicalize_existing_prefix(&target.path) {
+            let _lock = match config_lock::ConfigFileLock::acquire_for_path(
+                &path_env.home,
+                path_env.xdg_state_home(),
+                &canon_dest,
+            ) {
+                Ok(l) => l,
+                Err(e) => {
+                    report.results.push(SlotWriteResult {
+                        slot_name: target.kind.slot_name().into(),
+                        path: target.path,
+                        status: SlotStatus::Error(e.to_string()),
+                        prior_version: None,
+                    });
+                    continue;
+                }
+            };
+            match memory::is_write_revoked(&path_env, target.kind.slot_name(), &target.path) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(e) => {
+                    report.results.push(SlotWriteResult {
+                        slot_name: target.kind.slot_name().into(),
+                        path: target.path,
+                        status: SlotStatus::Error(e.to_string()),
+                        prior_version: None,
+                    });
+                    continue;
+                }
+            }
+            report
+                .results
+                .push(ext::write_ext_host(&target, &pointer_body, false));
+        }
     }
 
-    // Runtime-registered custom hosts (config/cli_hosts.json). Passed in
-    // explicitly by the caller — production `run` loads the registry,
-    // hermetic tests pass `&[]` — so this stays independent of which
-    // `home` the writer targets. Custom bootstrap slots are always
-    // markdown-with-markers.
+    // Runtime-registered custom hosts (config/cli_hosts.json).
+    // Checked under the shared per-file lock against BOTH host name and
+    // resolved destination path so a custom host sharing a revoked host's slot
+    // (e.g. `.claude/CLAUDE.md`) cannot reinstall the pointer!
     for host in custom_hosts {
         if let Some(filter) = target_filter {
             if !filter.iter().any(|t| t.eq_ignore_ascii_case(&host.name)) {
                 continue;
             }
         }
-        if revoked_hosts.contains(&host.name.to_ascii_lowercase()) {
+        let dest = home.join(&host.bootstrap_path);
+        if let Some(hook) = before_slot_lock {
+            hook(&host.name, &dest);
+        }
+        if dry_run {
+            if memory::is_write_revoked(&path_env, &host.name, &dest)? {
+                continue;
+            }
+            report
+                .results
+                .push(custom::write_bootstrap(host, home, &pointer_body, true));
             continue;
+        }
+        let canon_dest = match memory::safe_fs::canonicalize_existing_prefix(&dest) {
+            Ok(p) => p,
+            Err(e) => {
+                report.results.push(SlotWriteResult {
+                    slot_name: host.name.clone().into(),
+                    path: dest,
+                    status: SlotStatus::Error(e.to_string()),
+                    prior_version: None,
+                });
+                continue;
+            }
+        };
+        let _lock = match config_lock::ConfigFileLock::acquire_for_path(
+            &path_env.home,
+            path_env.xdg_state_home(),
+            &canon_dest,
+        ) {
+            Ok(l) => l,
+            Err(e) => {
+                report.results.push(SlotWriteResult {
+                    slot_name: host.name.clone().into(),
+                    path: dest,
+                    status: SlotStatus::Error(e.to_string()),
+                    prior_version: None,
+                });
+                continue;
+            }
+        };
+        match memory::is_write_revoked(&path_env, &host.name, &dest) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(e) => {
+                report.results.push(SlotWriteResult {
+                    slot_name: host.name.clone().into(),
+                    path: dest,
+                    status: SlotStatus::Error(e.to_string()),
+                    prior_version: None,
+                });
+                continue;
+            }
         }
         report
             .results
-            .push(custom::write_bootstrap(host, home, &pointer_body, dry_run));
+            .push(custom::write_bootstrap(host, home, &pointer_body, false));
     }
 
-    // Clean up old slot locations that v12 abandoned. We strip our
-    // marker block from those files so the user isn't left with a
-    // stale harvey block in a file that no CLI reads. We do NOT delete
-    // the file itself — the user may keep their own prose there.
-    if !revoked_hosts.contains("codex") {
-        cleanup_orphan_v11_slots(home, dry_run);
-    }
+    // Clean up old slot locations that v12 abandoned, respecting revocation inside the lock.
+    cleanup_orphan_v11_slots(&path_env, home, dry_run);
 
     Ok(report)
 }
@@ -668,10 +850,26 @@ const ORPHAN_SLOT_PATHS: &[&str] = &[
     ".codex/instructions.md",
 ];
 
-fn cleanup_orphan_v11_slots(home: &Path, dry_run: bool) {
+fn cleanup_orphan_v11_slots(path_env: &memory::safe_fs::PathEnv, home: &Path, dry_run: bool) {
     for rel in ORPHAN_SLOT_PATHS {
         let path = home.join(rel);
         if !path.exists() {
+            continue;
+        }
+        if dry_run {
+            continue;
+        }
+        let Ok(canon) = memory::safe_fs::canonicalize_existing_prefix(&path) else {
+            continue;
+        };
+        let Ok(_lock) = config_lock::ConfigFileLock::acquire_for_path(
+            &path_env.home,
+            path_env.xdg_state_home(),
+            &canon,
+        ) else {
+            continue;
+        };
+        if memory::is_write_revoked(path_env, "codex", &path).unwrap_or(true) {
             continue;
         }
         let prior = match std::fs::read_to_string(&path) {
@@ -679,7 +877,7 @@ fn cleanup_orphan_v11_slots(home: &Path, dry_run: bool) {
             Err(_) => continue,
         };
         let (next, removed) = writer::remove_markdown_block(&prior);
-        if !removed || dry_run {
+        if !removed {
             continue;
         }
         // If the file is now empty (only contained our block), delete it
@@ -1321,5 +1519,101 @@ mod tests {
         let v = format_verify_json_with_deep(&drifts, Some(&deep));
         assert_eq!(v["clean"], false);
         assert_eq!(v["deep"]["clean"], false);
+    }
+
+    #[tokio::test]
+    async fn custom_host_sharing_revoked_claude_slot_is_blocked_by_destination_check() {
+        // Codex P1 #4: custom host pointing at Claude's slot must not bypass Claude's revocation.
+        let tmp = TempDir::new().unwrap();
+        let home = std::fs::canonicalize(tmp.path()).unwrap();
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        let claude_md = home.join(".claude/CLAUDE.md");
+        std::fs::write(&claude_md, "# User Claude\n").unwrap();
+
+        memory::state::mutate_state(&home, None, |st| {
+            st.set_revoked("claude", "uninfect-memory-only");
+            Ok(())
+        })
+        .unwrap();
+
+        let alias_host = CustomHost {
+            name: "claude-alias".into(),
+            bootstrap_path: ".claude/CLAUDE.md".into(),
+            mcp_path: None,
+            mcp_format: None,
+            binary: None,
+        };
+        let report = run_with_home_and_body(&home, TEST_BODY, false, None, &[alias_host])
+            .await
+            .unwrap();
+        assert!(!report.results.iter().any(|r| r.slot_name == "claude"));
+        assert!(!report.results.iter().any(|r| r.slot_name == "claude-alias"));
+        assert_eq!(
+            std::fs::read_to_string(&claude_md).unwrap(),
+            "# User Claude\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_revoke_before_global_slot_lock_aborts_global_write() {
+        // Codex P1 #4: an already-running global infect must re-check revocation inside the
+        // shared per-file lock so a concurrent revoke is never overwritten.
+        let tmp = TempDir::new().unwrap();
+        let home = std::fs::canonicalize(tmp.path()).unwrap();
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        let claude_md = home.join(".claude/CLAUDE.md");
+        std::fs::write(&claude_md, "# User Claude\n").unwrap();
+
+        let home_clone = home.clone();
+        let hook = move |slot_name: &str, _dest: &Path| {
+            if slot_name == "claude" {
+                memory::state::mutate_state(&home_clone, None, |st| {
+                    st.set_revoked("claude", "concurrent-revoke");
+                    Ok(())
+                })
+                .unwrap();
+            }
+        };
+        let filter = vec!["claude".to_string()];
+        let report = run_with_home_and_body_with_hook(
+            &home,
+            TEST_BODY,
+            false,
+            Some(&filter),
+            &[],
+            Some(&hook),
+        )
+        .await
+        .unwrap();
+        assert!(report.results.is_empty(), "revoked claude must be skipped");
+        assert_eq!(
+            std::fs::read_to_string(&claude_md).unwrap(),
+            "# User Claude\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn memory_only_rejects_remove_and_local_only_flags() {
+        let code = dispatch(InfectArgs {
+            global: false,
+            mcp: false,
+            verify: false,
+            json: false,
+            deep: false,
+            repair: false,
+            dry_run: false,
+            target: vec![],
+            local: false,
+            dir: None,
+            detect_installed_only: false,
+            force_all: false,
+            remove: true,
+            ignore_derivatives: false,
+            memory_only: true,
+            host: vec!["claude".into()],
+        })
+        .await
+        .unwrap();
+        assert_eq!(code, 2, "--memory-only with --remove must exit 2");
     }
 }

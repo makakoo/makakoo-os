@@ -41,6 +41,7 @@ sha2.workspace = true
 base64 = "0.22"
 # okf ingest stages loose files/folders into a temp bundle root
 tempfile = "3"
+rand.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
