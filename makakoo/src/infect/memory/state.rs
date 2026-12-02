@@ -1,9 +1,16 @@
 //! Durable memory-only infect state: revocations, ownership ledger, and
 //! hash-only crash-recovery pending ops.
 //!
-//! Stored at `$MAKAKOO_HOME/state/memory-infect.json` (mode `0600`, atomic
-//! write). Never stores arbitrary user config content — only hashes and the
-//! exact non-secret entry/separator bytes written by Makakoo.
+//! Stored in a HOME-scoped directory independent of `MAKAKOO_HOME`:
+//! `${XDG_STATE_HOME:-$HOME/.local/state}/makakoo/memory-infect.json`
+//! (directory mode `0700`, file mode `0600`, atomic writes).
+//!
+//! Never stores arbitrary user config content — only hashes, non-secret
+//! Makakoo-owned entry/separator bytes, and hashed anchor metadata.
+//!
+//! Schema validation is strictly fail-closed: incomplete, mistyped,
+//! unknown-version, symlinked, or unreadable state is rejected so no writer
+//! can bypass a durable revocation.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -13,22 +20,20 @@ use anyhow::{bail, Context, Result};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
-use super::lock::ResolvedFileLock;
-use super::safe_fs::{atomic_write_bytes, ensure_private_dir, read_regular_file_bytes};
+use super::safe_fs::{atomic_write_bytes, read_regular_file_bytes};
+use crate::infect::config_lock::{ensure_private_dir, xdg_state_base, ConfigFileLock};
 
 pub const STATE_SCHEMA_VERSION: u32 = 1;
 pub const WRITER_VERSION: &str = "1";
+pub const STATE_SUBDIR: &str = "makakoo";
 pub const STATE_FILENAME: &str = "memory-infect.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MemoryInfectState {
     pub schema_version: u32,
-    #[serde(default)]
     pub revocations: BTreeMap<String, RevocationRecord>,
-    #[serde(default)]
     pub entries: Vec<LedgerEntry>,
-    #[serde(default)]
     pub pending_ops: Vec<PendingOp>,
 }
 
@@ -44,7 +49,7 @@ impl Default for MemoryInfectState {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RevocationRecord {
     pub revoked_at: String,
     pub reason: String,
@@ -65,7 +70,7 @@ pub enum EditKind {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LedgerEntry {
     pub host: String,
     pub resolved_real_path: String,
@@ -83,8 +88,25 @@ pub struct LedgerEntry {
     pub edit_kind: EditKind,
     /// For OpenCode JSON edits, whether Makakoo created the top-level
     /// `"instructions"` key (as opposed to appending to an existing array).
-    #[serde(default)]
     pub created_instructions_key: bool,
+    /// Whether the region before our inserted entry was empty at write time.
+    pub anchor_before_empty: bool,
+    /// Byte offset where `entry_bytes` started in the post-write document.
+    pub entry_start_offset: usize,
+    /// SHA-256 of the bytes before `entry_bytes` in the post-write document.
+    pub prefix_sha256: String,
+    /// SHA-256 of the bytes after `entry_bytes` in the post-write document.
+    pub suffix_sha256: String,
+    /// Short SHA-256 digests of non-empty trimmed lines (or sibling elements)
+    /// that preceded our entry at write time, used to detect relocation without
+    /// storing plaintext user content.
+    pub prefix_line_digests: Vec<String>,
+    /// For OpenCode JSON edits, the array index inside `instructions` where our
+    /// entry was written.
+    pub opencode_elem_index: Option<usize>,
+    /// Short SHA-256 digests of top-level OpenCode JSON keys preceding
+    /// `instructions` at write time.
+    pub prefix_key_digests: Vec<String>,
     pub writer_version: String,
     pub written_at: String,
     pub state: LedgerEntryState,
@@ -99,7 +121,7 @@ pub enum PendingAction {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PendingOp {
     pub op_id: String,
     pub host: String,
@@ -109,11 +131,11 @@ pub struct PendingOp {
     pub pre_write_file_sha256: Option<String>,
     pub target_post_write_file_sha256: Option<String>,
     pub entry_sha256: String,
-    pub tmp_path: String,
+    /// Validated sibling temporary path (`None` for unlink-only undo ops).
+    pub tmp_path: Option<String>,
     pub started_at: String,
     /// Non-secret ledger entry to commit if an install/update crashed right
     /// after atomic rename. Never contains arbitrary user content.
-    #[serde(default)]
     pub pending_entry: Option<LedgerEntry>,
 }
 
@@ -133,10 +155,17 @@ impl MemoryInfectState {
     }
 
     pub fn clear_revoked(&mut self, host: &str) -> bool {
-        self.revocations.remove(&host.to_ascii_lowercase()).is_some()
+        self.revocations
+            .remove(&host.to_ascii_lowercase())
+            .is_some()
     }
 
-    pub fn find_entry(&self, host: &str, resolved_real_path: &str, block_id: &str) -> Option<&LedgerEntry> {
+    pub fn find_entry(
+        &self,
+        host: &str,
+        resolved_real_path: &str,
+        block_id: &str,
+    ) -> Option<&LedgerEntry> {
         let host_lc = host.to_ascii_lowercase();
         self.entries.iter().find(|e| {
             e.host == host_lc
@@ -192,9 +221,8 @@ impl MemoryInfectState {
     }
 
     pub fn set_pending_op(&mut self, op: PendingOp) {
-        self.pending_ops.retain(|p| {
-            !(p.host == op.host && p.resolved_real_path == op.resolved_real_path)
-        });
+        self.pending_ops
+            .retain(|p| !(p.host == op.host && p.resolved_real_path == op.resolved_real_path));
         self.pending_ops.push(op);
     }
 
@@ -207,18 +235,107 @@ impl MemoryInfectState {
     }
 }
 
-/// Canonical path to the memory-infect state file under `makakoo_home`.
-pub fn state_file_path(makakoo_home: &Path) -> PathBuf {
-    makakoo_home.join("state").join(STATE_FILENAME)
+/// Resolve `$XDG_STATE_HOME` from the process environment only when `home`
+/// matches the process's own `$HOME` (preventing hermetic unit tests using a
+/// temporary `home` from inheriting the developer's host `XDG_STATE_HOME`).
+pub fn process_xdg_state_home_for_home(home: &Path) -> Option<PathBuf> {
+    let proc_home = dirs::home_dir()?;
+    if proc_home != home {
+        return None;
+    }
+    std::env::var_os("XDG_STATE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
 }
 
-/// Read-only load of `$MAKAKOO_HOME/state/memory-infect.json`.
+/// Canonical HOME-scoped state directory: `${XDG_STATE_HOME:-$HOME/.local/state}/makakoo`.
+pub fn state_dir_path(home: &Path, xdg_state_home: Option<&Path>) -> PathBuf {
+    xdg_state_base(home, xdg_state_home).join(STATE_SUBDIR)
+}
+
+/// Canonical HOME-scoped state file: `${XDG_STATE_HOME:-$HOME/.local/state}/makakoo/memory-infect.json`.
+pub fn state_file_path(home: &Path, xdg_state_home: Option<&Path>) -> PathBuf {
+    state_dir_path(home, xdg_state_home).join(STATE_FILENAME)
+}
+
+/// Strictly validate a parsed v1 `MemoryInfectState`.
+fn validate_state(state: &MemoryInfectState, path: &Path) -> Result<()> {
+    if state.schema_version != STATE_SCHEMA_VERSION {
+        bail!(
+            "unsupported memory-infect state schemaVersion {} (expected {}) in {}",
+            state.schema_version,
+            STATE_SCHEMA_VERSION,
+            path.display()
+        );
+    }
+    for (host, rec) in &state.revocations {
+        if host.trim().is_empty() {
+            bail!(
+                "invalid memory-infect state in {}: empty revocation host key",
+                path.display()
+            );
+        }
+        if rec.revoked_at.trim().is_empty() || rec.reason.trim().is_empty() {
+            bail!(
+                "invalid memory-infect state in {}: incomplete revocation record for '{}'",
+                path.display(),
+                host
+            );
+        }
+    }
+    for entry in &state.entries {
+        validate_ledger_entry(entry, path)?;
+    }
+    for op in &state.pending_ops {
+        if op.op_id.trim().is_empty()
+            || op.host.trim().is_empty()
+            || op.resolved_real_path.trim().is_empty()
+            || op.block_id.trim().is_empty()
+            || op.entry_sha256.trim().is_empty()
+            || op.started_at.trim().is_empty()
+        {
+            bail!(
+                "invalid memory-infect state in {}: incomplete pendingOp record",
+                path.display()
+            );
+        }
+        if let Some(ref pe) = op.pending_entry {
+            validate_ledger_entry(pe, path)?;
+        }
+    }
+    Ok(())
+}
+
+fn validate_ledger_entry(entry: &LedgerEntry, path: &Path) -> Result<()> {
+    if entry.host.trim().is_empty()
+        || entry.resolved_real_path.trim().is_empty()
+        || entry.block_id.trim().is_empty()
+        || entry.post_write_file_sha256.trim().is_empty()
+        || entry.entry_sha256.trim().is_empty()
+        || entry.prefix_sha256.trim().is_empty()
+        || entry.suffix_sha256.trim().is_empty()
+        || entry.writer_version.trim().is_empty()
+        || entry.written_at.trim().is_empty()
+    {
+        bail!(
+            "invalid memory-infect state in {}: incomplete ledger entry",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+/// Read-only load of `${XDG_STATE_HOME:-$HOME/.local/state}/makakoo/memory-infect.json`.
 ///
-/// Never creates directories or files. Returns default empty state if the file
-/// does not exist. Fails closed on symlinks, non-regular files, malformed JSON,
-/// or unknown `schemaVersion`.
-pub fn load_state_readonly(makakoo_home: &Path) -> Result<MemoryInfectState> {
-    let path = state_file_path(makakoo_home);
+/// Never creates directories or files. Returns default empty state iff the file
+/// does not exist. Fails closed on symlinks, non-regular files, unreadable
+/// files, malformed JSON, missing/mistyped v1 fields, or unknown `schemaVersion`.
+pub fn load_state_readonly(
+    home: &Path,
+    xdg_state_home: Option<&Path>,
+) -> Result<MemoryInfectState> {
+    let path = state_file_path(home, xdg_state_home);
     match fs::symlink_metadata(&path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -235,48 +352,105 @@ pub fn load_state_readonly(makakoo_home: &Path) -> Result<MemoryInfectState> {
     }
 
     let bytes = read_regular_file_bytes(&path)?;
-    let state: MemoryInfectState = serde_json::from_slice(&bytes)
+
+    // Pre-check raw JSON value so `schemaVersion` type/version errors are clear
+    // and never coerced from booleans or floats.
+    let raw_val: serde_json::Value = serde_json::from_slice(&bytes)
         .with_context(|| format!("malformed memory-infect state file {}", path.display()))?;
-    if state.schema_version != STATE_SCHEMA_VERSION {
+    let Some(obj) = raw_val.as_object() else {
         bail!(
-            "unsupported memory-infect state schemaVersion {} (expected {}) in {}",
-            state.schema_version,
-            STATE_SCHEMA_VERSION,
+            "malformed memory-infect state file {}: root must be a JSON object",
             path.display()
         );
+    };
+    match obj.get("schemaVersion") {
+        Some(v) if v.as_u64() == Some(STATE_SCHEMA_VERSION as u64) => {}
+        Some(v) if v.is_u64() || v.is_i64() => {
+            bail!(
+                "unsupported memory-infect state schemaVersion {} (expected {}) in {}",
+                v,
+                STATE_SCHEMA_VERSION,
+                path.display()
+            );
+        }
+        Some(v) => {
+            bail!(
+                "invalid memory-infect state schemaVersion {} (expected integer {}) in {}",
+                v,
+                STATE_SCHEMA_VERSION,
+                path.display()
+            );
+        }
+        None => {
+            bail!(
+                "incomplete memory-infect state file {}: missing required field 'schemaVersion'",
+                path.display()
+            );
+        }
     }
+
+    let state: MemoryInfectState = serde_json::from_slice(&bytes).with_context(|| {
+        format!(
+            "malformed or incomplete memory-infect state file {}",
+            path.display()
+        )
+    })?;
+    validate_state(&state, &path)?;
     Ok(state)
 }
 
-/// Load the set of revoked host identifiers (lowercased) from `makakoo_home`.
-///
-/// Returns an empty set when no state file exists; fails closed if the state
-/// file exists but is corrupt or uses an unsupported schema version.
-pub fn load_revoked_hosts(makakoo_home: &Path) -> Result<BTreeSet<String>> {
-    Ok(load_state_readonly(makakoo_home)?.revoked_host_set())
+/// Convenience wrapper for callers that only hold `home` (honors `XDG_STATE_HOME`
+/// when `home` matches process `$HOME`).
+pub fn load_state_readonly_for_home(home: &Path) -> Result<MemoryInfectState> {
+    let xdg = process_xdg_state_home_for_home(home);
+    load_state_readonly(home, xdg.as_deref())
 }
 
-/// Atomically mutate and persist `$MAKAKOO_HOME/state/memory-infect.json`
-/// (mode `0600`) under the state lock.
-pub fn mutate_state<F, R>(makakoo_home: &Path, f: F) -> Result<R>
+/// Load the set of revoked host identifiers (lowercased) from the HOME-scoped state file.
+///
+/// Returns an empty set when no state file exists; fails closed if the state
+/// file exists but is corrupt, incomplete, mistyped, unreadable, or uses an
+/// unsupported schema version.
+pub fn load_revoked_hosts(home: &Path, xdg_state_home: Option<&Path>) -> Result<BTreeSet<String>> {
+    Ok(load_state_readonly(home, xdg_state_home)?.revoked_host_set())
+}
+
+/// Convenience wrapper for callers that only hold `home`.
+pub fn load_revoked_hosts_for_home(home: &Path) -> Result<BTreeSet<String>> {
+    let xdg = process_xdg_state_home_for_home(home);
+    load_revoked_hosts(home, xdg.as_deref())
+}
+
+/// Atomically mutate and persist
+/// `${XDG_STATE_HOME:-$HOME/.local/state}/makakoo/memory-infect.json`
+/// (mode `0600`) under the shared per-file lock.
+pub fn mutate_state<F, R>(home: &Path, xdg_state_home: Option<&Path>, f: F) -> Result<R>
 where
     F: FnOnce(&mut MemoryInfectState) -> Result<R>,
 {
-    let state_dir = makakoo_home.join("state");
+    let state_dir = state_dir_path(home, xdg_state_home);
     ensure_private_dir(&state_dir)?;
-    let _lock = ResolvedFileLock::acquire_for_state(makakoo_home)?;
-    let mut state = load_state_readonly(makakoo_home)?;
+    let canon_dir = fs::canonicalize(&state_dir)
+        .with_context(|| format!("cannot canonicalize state dir {}", state_dir.display()))?;
+    let canon_state_path = canon_dir.join(STATE_FILENAME);
+    let _lock = ConfigFileLock::acquire_for_path(home, xdg_state_home, &canon_state_path)?;
+    let mut state = load_state_readonly(home, xdg_state_home)?;
     let result = f(&mut state)?;
-    save_state_unlocked(makakoo_home, &state)?;
+    validate_state(&state, &canon_state_path)?;
+    save_state_unlocked(home, xdg_state_home, &state)?;
     Ok(result)
 }
 
-fn save_state_unlocked(makakoo_home: &Path, state: &MemoryInfectState) -> Result<()> {
-    let state_dir = makakoo_home.join("state");
+fn save_state_unlocked(
+    home: &Path,
+    xdg_state_home: Option<&Path>,
+    state: &MemoryInfectState,
+) -> Result<()> {
+    let state_dir = state_dir_path(home, xdg_state_home);
     ensure_private_dir(&state_dir)?;
-    let path = state_file_path(makakoo_home);
-    let mut bytes = serde_json::to_vec_pretty(state)
-        .context("failed to serialize memory-infect state")?;
+    let path = state_file_path(home, xdg_state_home);
+    let mut bytes =
+        serde_json::to_vec_pretty(state).context("failed to serialize memory-infect state")?;
     bytes.push(b'\n');
     atomic_write_bytes(&path, &bytes, 0o600)
 }
@@ -289,55 +463,66 @@ mod tests {
     #[test]
     fn missing_state_loads_empty_without_creating_files() {
         let tmp = TempDir::new().unwrap();
-        let state = load_state_readonly(tmp.path()).unwrap();
+        let state = load_state_readonly(tmp.path(), None).unwrap();
         assert_eq!(state.schema_version, STATE_SCHEMA_VERSION);
         assert!(state.revocations.is_empty());
         assert!(state.entries.is_empty());
-        assert!(!tmp.path().join("state").exists());
+        assert!(!tmp.path().join(".local").exists());
     }
 
     #[test]
-    fn mutate_state_writes_mode_0600_and_round_trips() {
+    fn mutate_state_writes_mode_0600_under_home_xdg_state_and_round_trips() {
         let tmp = TempDir::new().unwrap();
-        mutate_state(tmp.path(), |s| {
+        mutate_state(tmp.path(), None, |s| {
             s.set_revoked("Codex", "uninfect-memory-only");
             Ok(())
         })
         .unwrap();
 
-        let path = state_file_path(tmp.path());
+        let dir = state_dir_path(tmp.path(), None);
+        let path = state_file_path(tmp.path(), None);
+        assert!(path.starts_with(tmp.path().join(".local/state/makakoo")));
         assert!(path.exists());
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            let dir_mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700, "state dir must be 0700");
             let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600, "state file must be 0600");
         }
 
-        let reloaded = load_state_readonly(tmp.path()).unwrap();
+        let reloaded = load_state_readonly(tmp.path(), None).unwrap();
         assert!(reloaded.is_revoked("codex"));
         assert!(!reloaded.is_revoked("claude"));
     }
 
     #[test]
-    fn unknown_newer_schema_version_fails_closed() {
+    fn strict_v1_rejects_incomplete_mistyped_bool_and_unknown_schema_versions() {
         let tmp = TempDir::new().unwrap();
-        let path = state_file_path(tmp.path());
+        let path = state_file_path(tmp.path(), None);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, r#"{"schemaVersion": 99, "revocations": {}}"#).unwrap();
 
-        let err = load_state_readonly(tmp.path()).unwrap_err();
-        assert!(err.to_string().contains("schemaVersion 99"));
-    }
+        let bad_cases = [
+            // Codex P1 #5 minimal cases:
+            r#"{"schemaVersion": 1}"#,
+            r#"{"schemaVersion": true, "entries": "bad"}"#,
+            r#"{"schemaVersion": true, "revocations": {}, "entries": [], "pendingOps": []}"#,
+            r#"{"schemaVersion": 1, "revocations": {}, "entries": "bad", "pendingOps": []}"#,
+            r#"{"schemaVersion": 1, "revocations": {"claude": "bad"}, "entries": [], "pendingOps": []}"#,
+            r#"{"schemaVersion": 1, "revocations": {}, "entries": []}"#,
+            r#"{"schemaVersion": 1, "revocations": {}, "entries": [], "pendingOps": [], "extra": 1}"#,
+            r#"{"schemaVersion": 99, "revocations": {}, "entries": [], "pendingOps": []}"#,
+            r#"{broken json"#,
+            r#"[]"#,
+        ];
 
-    #[test]
-    fn malformed_state_json_fails_closed() {
-        let tmp = TempDir::new().unwrap();
-        let path = state_file_path(tmp.path());
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, "{broken json").unwrap();
-
-        let err = load_state_readonly(tmp.path()).unwrap_err();
-        assert!(err.to_string().contains("malformed"));
+        for raw in bad_cases {
+            fs::write(&path, raw).unwrap();
+            assert!(
+                load_state_readonly(tmp.path(), None).is_err(),
+                "expected strict v1 validation failure for: {raw}"
+            );
+        }
     }
 }

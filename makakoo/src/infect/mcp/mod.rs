@@ -282,7 +282,28 @@ pub fn sync_all(
         let path = cli_home.join(rel);
         // Custom hosts never get Codex's model_instructions_file hack —
         // they either read their bootstrap slot natively or don't need it.
-        let outcome = sync_one_at(&path, format, &spec, dry_run, None);
+        let outcome = if !dry_run && path.parent().is_some_and(|p| p.exists()) {
+            let path_env = crate::infect::memory::safe_fs::PathEnv::for_home(
+                cli_home.to_path_buf(),
+                makakoo_home.to_path_buf(),
+            );
+            match crate::infect::memory::safe_fs::canonicalize_existing_prefix(&path).and_then(
+                |canon| {
+                    crate::infect::config_lock::ConfigFileLock::acquire_for_path(
+                        &path_env.home,
+                        path_env.xdg_state_home(),
+                        &canon,
+                    )
+                },
+            ) {
+                Ok(_lock) => sync_one_at(&path, format, &spec, false, None),
+                Err(e) => SyncOutcome::Error {
+                    message: format!("failed to lock {}: {e}", path.display()),
+                },
+            }
+        } else {
+            sync_one_at(&path, format, &spec, dry_run, None)
+        };
         report.results.push(McpSyncResult {
             name: Cow::Owned(host.name.clone()),
             path,
@@ -301,16 +322,83 @@ pub fn sync_one(
     spec: &McpServerSpec,
     dry_run: bool,
 ) -> SyncOutcome {
+    sync_one_with_hook(home, makakoo_home, target, spec, dry_run, None)
+}
+
+/// Variant of [`sync_one`] exposing a deterministic pre-lock hook so tests can
+/// verify that a concurrent revocation is observed inside the shared per-file
+/// lock before Codex writes `model_instructions_file`.
+pub fn sync_one_with_hook(
+    home: &Path,
+    makakoo_home: &Path,
+    target: &McpTarget,
+    spec: &McpServerSpec,
+    dry_run: bool,
+    before_lock: Option<&dyn Fn(&Path)>,
+) -> SyncOutcome {
     let path = target.config_path_for_home(home);
+    if let Some(parent) = path.parent() {
+        if !parent.exists() {
+            return SyncOutcome::Skipped {
+                reason: format!("not installed (no config dir at {})", parent.display()),
+            };
+        }
+    }
+
+    if let Some(hook) = before_lock {
+        hook(&path);
+    }
+
+    let path_env = crate::infect::memory::safe_fs::PathEnv::for_home(
+        home.to_path_buf(),
+        makakoo_home.to_path_buf(),
+    );
+
+    // Acquire the shared per-file lock on real writes so MCP sync cannot race
+    // with concurrent scoped memory infect/uninfect on the same config file.
+    let _file_lock = if !dry_run {
+        match crate::infect::memory::safe_fs::canonicalize_existing_prefix(&path).and_then(
+            |canon| {
+                crate::infect::config_lock::ConfigFileLock::acquire_for_path(
+                    &path_env.home,
+                    path_env.xdg_state_home(),
+                    &canon,
+                )
+            },
+        ) {
+            Ok(l) => Some(l),
+            Err(e) => {
+                return SyncOutcome::Error {
+                    message: format!("failed to lock {}: {e}", path.display()),
+                }
+            }
+        }
+    } else {
+        None
+    };
+
     // Codex is the only built-in whose bootstrap must be wired via
-    // `model_instructions_file` (see note in sync_one_at); everything
-    // else passes None. Skip `model_instructions_file` if the host has a
-    // durable memory revocation (or fail closed if revocation state is unreadable).
+    // `model_instructions_file`. Re-check HOME-scoped revocation state INSIDE
+    // the lock. Fail closed with an explicit error on corrupt/unreadable state
+    // (never silently drop existing `model_instructions_file`).
     let mif = if matches!(target.format(), McpFormat::TomlInlineTable) {
-        let revoked = crate::infect::memory::state::load_revoked_hosts(makakoo_home)
-            .map(|set| set.contains(&target.short_name().to_ascii_lowercase()))
-            .unwrap_or(true);
-        if revoked {
+        let state = match crate::infect::memory::state::load_state_readonly(
+            &path_env.home,
+            path_env.xdg_state_home(),
+        ) {
+            Ok(s) => s,
+            Err(e) => {
+                return SyncOutcome::Error {
+                    message: format!(
+                        "refusing codex config sync because memory-infect state is invalid: {e}"
+                    ),
+                }
+            }
+        };
+        if state.is_revoked(target.short_name()) {
+            // Never add `model_instructions_file` for a revoked host, and never
+            // silently remove one that was already present (adapters::codex::sync
+            // leaves any existing key untouched when passed `None`).
             None
         } else {
             Some(crate::infect::canonical_bootstrap_path(makakoo_home))
@@ -565,5 +653,72 @@ mod tests {
         // Every target should be skipped because tmpdir has no CLI dirs.
         assert!(report.skipped() > 0);
         assert_eq!(report.added(), 0);
+    }
+
+    #[test]
+    fn codex_mcp_sync_fails_closed_on_corrupt_state_without_dropping_existing_mif() {
+        // Triage #4: corrupt/incomplete state returns Error and never removes existing mif.
+        let tmp = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(tmp.path()).unwrap();
+        std::fs::create_dir_all(home.join(".codex")).unwrap();
+        let cfg = home.join(".codex/config.toml");
+        let original = "model_instructions_file = \"/existing/global.md\"\n";
+        std::fs::write(&cfg, original).unwrap();
+
+        let state_path = crate::infect::memory::state::state_file_path(&home, None);
+        std::fs::create_dir_all(state_path.parent().unwrap()).unwrap();
+        std::fs::write(&state_path, r#"{"schemaVersion": 1}"#).unwrap();
+
+        let spec = McpServerSpec::default_harvey(&home, None);
+        let outcome = sync_one(&home, &home, &McpTarget::Codex, &spec, false);
+        assert!(
+            matches!(outcome, SyncOutcome::Error { ref message } if message.contains("memory-infect state")),
+            "expected explicit fail-closed Error, got {outcome:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&cfg).unwrap(),
+            original,
+            "existing model_instructions_file must never be dropped on corrupt state"
+        );
+    }
+
+    #[test]
+    fn codex_mcp_sync_never_adds_and_never_removes_mif_when_revoked_and_catches_race() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = std::fs::canonicalize(tmp.path()).unwrap();
+        std::fs::create_dir_all(home.join(".codex")).unwrap();
+        let cfg = home.join(".codex/config.toml");
+        let spec = McpServerSpec::default_harvey(&home, None);
+
+        // 1. Concurrent revoke right before Codex MCP sync takes lock -> mif NOT added.
+        let home_clone = home.clone();
+        let hook = move |_p: &Path| {
+            crate::infect::memory::state::mutate_state(&home_clone, None, |st| {
+                st.set_revoked("codex", "concurrent-revoke");
+                Ok(())
+            })
+            .unwrap();
+        };
+        let o1 = sync_one_with_hook(&home, &home, &McpTarget::Codex, &spec, false, Some(&hook));
+        assert_eq!(o1, SyncOutcome::Added);
+        let text1 = std::fs::read_to_string(&cfg).unwrap();
+        assert!(text1.contains("[mcp_servers.harvey]"));
+        assert!(
+            !text1.contains("model_instructions_file"),
+            "revoked codex must not receive model_instructions_file: {text1}"
+        );
+
+        // 2. Existing model_instructions_file is NEVER silently removed when revoked.
+        std::fs::write(&cfg, "model_instructions_file = \"/user/custom.md\"\n").unwrap();
+        let o2 = sync_one(&home, &home, &McpTarget::Codex, &spec, false);
+        assert_eq!(o2, SyncOutcome::Updated);
+        let text2 = std::fs::read_to_string(&cfg).unwrap();
+        assert!(text2.contains("model_instructions_file = \"/user/custom.md\""));
+        assert!(text2.contains("[mcp_servers.harvey]"));
+        // Second sync is Unchanged (no flapping!).
+        assert_eq!(
+            sync_one(&home, &home, &McpTarget::Codex, &spec, false),
+            SyncOutcome::Unchanged
+        );
     }
 }

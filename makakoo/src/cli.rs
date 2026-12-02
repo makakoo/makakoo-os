@@ -300,6 +300,13 @@ pub enum Commands {
         /// block (no persona, GYM hooks, skill/memory symlinks, extension
         /// hosts, MCP registrations, or orphan cleanup). Requires `--host`.
         /// Combine with `--verify` for a strictly read-only status check.
+        ///
+        /// Consent state lives in `${XDG_STATE_HOME:-$HOME/.local/state}/makakoo/memory-infect.json`
+        /// (mode 0600, independent of `MAKAKOO_HOME`). Per-file writes coordinate
+        /// through the shared lock protocol in
+        /// `${XDG_STATE_HOME:-$HOME/.local/state}/agent-config-locks/<sha256(realpath)>.lock`
+        /// (statically verifiable dead-owner reclaim on Unix; never steals live or
+        /// unverifiable locks; never steals on Windows).
         #[arg(long)]
         memory_only: bool,
         /// Repeatable host ID for `--memory-only` (supported: codex, claude,
@@ -317,9 +324,13 @@ pub enum Commands {
     /// preserves any prose the user wrote around the block.
     ///
     /// With `--memory-only --host <id>`, records a durable revocation in
-    /// `$MAKAKOO_HOME/state/memory-infect.json` (honored by `infect --global`
-    /// and the watchdog across relaunches) and performs ownership-safe,
-    /// byte-exact undo of the memory-only block.
+    /// `${XDG_STATE_HOME:-$HOME/.local/state}/makakoo/memory-infect.json`
+    /// (independent of `MAKAKOO_HOME`, honored across relaunches by
+    /// `infect --global`, MCP sync, drift repair, `lib-harvey-core`, and the
+    /// watchdog) under the shared per-file lock in
+    /// `${XDG_STATE_HOME:-$HOME/.local/state}/agent-config-locks/`, then
+    /// performs ownership-safe, byte-exact undo of the memory-only block
+    /// without deleting unmanaged or legacy wiring (reported as residual wiring).
     Uninfect {
         /// Restrict to a comma-separated subset of targets
         /// (claude,gemini,codex,opencode,vibe,qwen,cursor,pi,kimi).

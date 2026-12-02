@@ -14,7 +14,14 @@
 use std::fs;
 use std::path::Path;
 
+use anyhow::Result;
+
 use crate::infect::mcp::{McpServerSpec, McpTarget};
+use crate::infect::memory::safe_fs::{read_regular_file_bytes, sha256_hex, MemoryHost, PathEnv};
+use crate::infect::memory::span::{inspect_markdown, inspect_opencode_json};
+use crate::infect::memory::{verify_one_host, VerifyStatus};
+use crate::infect::pointer::{render_pointer_body, render_pointer_for_opencode};
+use crate::infect::writer::{render_markdown_block, render_opencode_entry};
 
 /// Per-target drift status. Every field defaults to `false` (clean).
 #[derive(Debug, Default, Clone)]
@@ -34,6 +41,14 @@ pub struct DriftReport {
     pub gym_hook_missing: bool,
     /// Sprint-010: GYM hook present but content diverges from canonical.
     pub gym_hook_divergent: bool,
+    /// CW-4.1: host memory sharing is durably revoked (reported as `revoked`,
+    /// never as `bootstrap-missing`).
+    pub memory_revoked: bool,
+    /// CW-4.1: authorized memory-only managed host whose owned block is missing.
+    pub memory_only_missing: bool,
+    /// CW-4.1: authorized memory-only managed host whose owned block failed
+    /// full-block SHA-256 verification or is in conflict.
+    pub memory_only_conflict: bool,
 }
 
 impl DriftReport {
@@ -49,6 +64,8 @@ impl DriftReport {
             && !self.recursive_symlink_in_memory
             && !self.gym_hook_missing
             && !self.gym_hook_divergent
+            && !self.memory_only_missing
+            && !self.memory_only_conflict
     }
 
     pub fn issue_count(&self) -> usize {
@@ -64,6 +81,8 @@ impl DriftReport {
             self.recursive_symlink_in_memory,
             self.gym_hook_missing,
             self.gym_hook_divergent,
+            self.memory_only_missing,
+            self.memory_only_conflict,
         ]
         .iter()
         .filter(|x| **x)
@@ -105,6 +124,12 @@ impl DriftReport {
         if self.gym_hook_divergent {
             out.push("gym-hook-divergent");
         }
+        if self.memory_only_missing {
+            out.push("memory-only-missing");
+        }
+        if self.memory_only_conflict {
+            out.push("memory-only-conflict");
+        }
         out
     }
 }
@@ -119,22 +144,47 @@ pub fn audit(
     makakoo_home: &Path,
     target: McpTarget,
     spec: &McpServerSpec,
-) -> DriftReport {
+) -> Result<DriftReport> {
     let mut r = DriftReport {
         target: Some(target),
         ..Default::default()
     };
 
-    let revoked_memory = crate::infect::memory::state::load_revoked_hosts(makakoo_home)
-        .map(|set| set.contains(&target.short_name().to_ascii_lowercase()))
-        .unwrap_or(false);
+    let path_env = PathEnv::for_home(home.to_path_buf(), makakoo_home.to_path_buf());
+    // Fail closed using the exact same strict HOME-scoped reader as the writers.
+    let state = crate::infect::memory::state::load_state_readonly(
+        &path_env.home,
+        path_env.xdg_state_home(),
+    )?;
+    let name_lc = target.short_name().to_ascii_lowercase();
+    let revoked_memory = state.is_revoked(&name_lc);
+    r.memory_revoked = revoked_memory;
 
-    // -- Bootstrap presence --------------------------------------------
-    if !revoked_memory {
-        let bootstrap = home.join(target.bootstrap_rel_path());
-        if !bootstrap.exists() || !contains_bootstrap_marker(&bootstrap) {
-            r.bootstrap_missing = true;
+    // -- Bootstrap presence (strictly distinct from `makakoo:infect-memory`) --
+    let bootstrap = home.join(target.bootstrap_rel_path());
+    let has_valid_global_bootstrap =
+        verify_global_bootstrap_block(&bootstrap, target, makakoo_home);
+
+    if !revoked_memory && !has_valid_global_bootstrap {
+        // If this host is an authorized memory-only managed host (recorded in
+        // the ledger, not revoked, no global bootstrap), audit ONLY its
+        // memory-only block via full-block SHA-256 hash so watchdog performs
+        // scoped repair instead of clobbering it with `infect --global`.
+        if state.find_entry_for_host(&name_lc).is_some() {
+            if let Some(mem_host) = MemoryHost::parse(&name_lc) {
+                let v = verify_one_host(&path_env, mem_host, &state);
+                match v.status {
+                    VerifyStatus::Configured => {}
+                    VerifyStatus::Missing => r.memory_only_missing = true,
+                    VerifyStatus::Conflict
+                    | VerifyStatus::NotOwned
+                    | VerifyStatus::RevokedBlockPresent
+                    | VerifyStatus::Revoked => r.memory_only_conflict = true,
+                }
+                return Ok(r);
+            }
         }
+        r.bootstrap_missing = true;
     }
 
     // -- MCP entry -----------------------------------------------------
@@ -186,8 +236,6 @@ pub fn audit(
     }
 
     // -- GYM error-funnel hook (only CLIs with JS Stop-hook surface) ---
-    // Only 3 of 7 targets have a JS hook convention today — the others
-    // report `NotApplicable` and leave both flags false (clean).
     if let Some(slot) = gym_hook_slot_for_target(&target) {
         use crate::infect::hooks::{audit_hook, HookDriftState};
         match audit_hook(slot, home) {
@@ -197,7 +245,7 @@ pub fn audit(
         }
     }
 
-    r
+    Ok(r)
 }
 
 /// Map an `McpTarget` to its `HookSlot` if one exists. Codex, Qwen,
@@ -208,25 +256,28 @@ fn gym_hook_slot_for_target(target: &McpTarget) -> Option<&'static crate::infect
     HOOK_SLOTS.iter().find(|s| s.name == name)
 }
 
-/// Audit every target. See [`audit`] for the home/makakoo_home split.
-pub fn audit_all(home: &Path, makakoo_home: &Path, spec: &McpServerSpec) -> Vec<DriftReport> {
-    McpTarget::all()
-        .iter()
-        .map(|t| audit(home, makakoo_home, *t, spec))
-        .collect()
+/// Audit every target. Fails closed if the HOME-scoped revocation state is
+/// invalid or unreadable.
+pub fn audit_all(
+    home: &Path,
+    makakoo_home: &Path,
+    spec: &McpServerSpec,
+) -> Result<Vec<DriftReport>> {
+    let mut out = Vec::with_capacity(McpTarget::all().len());
+    for t in McpTarget::all() {
+        out.push(audit(home, makakoo_home, *t, spec)?);
+    }
+    Ok(out)
 }
 
-/// Apply repairs derived from a previous audit. `home` is OS-level $HOME,
-/// `makakoo_home` is `$MAKAKOO_HOME`. Returns a list of human-readable
-/// repair actions taken. MCP repair is delegated to the regular `sync`
-/// path (idempotent) — this function only handles the symlink +
-/// recursive-symlink classes the regular adapters can't see.
+/// Apply repairs derived from a previous audit. Fails closed if the HOME-scoped
+/// revocation state is invalid or unreadable.
 pub fn repair_symlinks(
     home: &Path,
     makakoo_home: &Path,
     target: McpTarget,
     drift: &DriftReport,
-) -> Vec<String> {
+) -> Result<Vec<String>> {
     let mut actions = Vec::new();
 
     // Recursive symlink in shared auto-memory — kill it.
@@ -240,9 +291,12 @@ pub fn repair_symlinks(
         }
     }
 
-    let revoked_memory = crate::infect::memory::state::load_revoked_hosts(makakoo_home)
-        .map(|set| set.contains(&target.short_name().to_ascii_lowercase()))
-        .unwrap_or(true);
+    let path_env = PathEnv::for_home(home.to_path_buf(), makakoo_home.to_path_buf());
+    let state = crate::infect::memory::state::load_state_readonly(
+        &path_env.home,
+        path_env.xdg_state_home(),
+    )?;
+    let revoked_memory = state.is_revoked(target.short_name());
 
     if !revoked_memory && (drift.memory_broken || drift.memory_wrong_target) {
         if let Some(mempath) = target.memory_path_for_home(home, makakoo_home) {
@@ -283,7 +337,7 @@ pub fn repair_symlinks(
         }
     }
 
-    actions
+    Ok(actions)
 }
 
 // ─────────────────────────────────────────────────────────────────────
@@ -391,10 +445,63 @@ fn recreate_symlink(path: &Path, canonical: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-fn contains_bootstrap_marker(path: &Path) -> bool {
-    fs::read_to_string(path)
-        .map(|s| s.contains("harvey:infect-global") || s.contains("makakoo:infect-memory"))
-        .unwrap_or(false)
+/// Verify that `path` holds an intact global `harvey:infect-global` bootstrap
+/// block (strictly distinct from `makakoo:infect-memory`).
+///
+/// When the canonical `$MAKAKOO_HOME/bootstrap/global.md` exists, requires an
+/// exact full-block SHA-256 hash match against the rendered v12 pointer block
+/// so damaged blocks that merely retain the marker substring are never called
+/// clean (Triage #2).
+fn verify_global_bootstrap_block(path: &Path, target: McpTarget, makakoo_home: &Path) -> bool {
+    let Ok(bytes) = read_regular_file_bytes(path) else {
+        return false;
+    };
+    let Ok(raw) = String::from_utf8(bytes) else {
+        return false;
+    };
+    let canonical = crate::infect::canonical_bootstrap_path(makakoo_home);
+    let canonical_exists = canonical.is_file();
+
+    match target {
+        McpTarget::OpenCode => {
+            let Ok(insp) = inspect_opencode_json(&raw) else {
+                return false;
+            };
+            let (Some(arr), Some(idx)) = (&insp.instructions_array, insp.legacy_elem_idx) else {
+                return false;
+            };
+            let elem = &arr.elements[idx];
+            let found_slice = &raw[elem.start..elem.end];
+            if canonical_exists {
+                let expected_entry =
+                    render_opencode_entry(&render_pointer_for_opencode(&canonical));
+                let Ok(expected_json) = serde_json::to_string(&expected_entry) else {
+                    return false;
+                };
+                sha256_hex(found_slice.as_bytes()) == sha256_hex(expected_json.as_bytes())
+            } else {
+                !found_slice.is_empty()
+            }
+        }
+        _ => {
+            let Ok(insp) = inspect_markdown(&raw) else {
+                return false;
+            };
+            let Some((start, end)) = insp.legacy_span else {
+                return false;
+            };
+            let found_slice = &raw[start..end];
+            if canonical_exists {
+                let expected = render_markdown_block(&render_pointer_body(&canonical));
+                let expected_trimmed = expected.trim_end_matches('\n');
+                sha256_hex(found_slice.as_bytes()) == sha256_hex(expected_trimmed.as_bytes())
+            } else {
+                // Legacy fallback when canonical global.md is absent (e.g. isolated
+                // pre-v12 unit fixtures): still requires valid paired markers.
+                found_slice.contains('\n')
+            }
+        }
+    }
 }
 
 // Drift tests cover Unix symlink behaviour specifically (the MCP
@@ -435,7 +542,7 @@ mod tests {
     #[test]
     fn empty_home_reports_missing_bootstrap_and_mcp() {
         let dir = tempdir().unwrap();
-        let r = audit(dir.path(), dir.path(), McpTarget::Vibe, &spec(dir.path()));
+        let r = audit(dir.path(), dir.path(), McpTarget::Vibe, &spec(dir.path())).unwrap();
         assert!(r.bootstrap_missing);
         assert!(r.mcp_missing);
         assert!(!r.is_clean());
@@ -472,7 +579,7 @@ mod tests {
         let skills_link = dir.path().join(McpTarget::Vibe.skills_rel_path().unwrap());
         std::os::unix::fs::symlink(&skills_canonical, &skills_link).unwrap();
 
-        let r = audit(dir.path(), dir.path(), McpTarget::Vibe, &s);
+        let r = audit(dir.path(), dir.path(), McpTarget::Vibe, &s).unwrap();
         assert!(
             r.is_clean(),
             "expected clean drift but got {:?}",
@@ -488,7 +595,7 @@ mod tests {
         fs::create_dir_all(skills_link.parent().unwrap()).unwrap();
         std::os::unix::fs::symlink(&dead_target, &skills_link).unwrap();
 
-        let r = audit(dir.path(), dir.path(), McpTarget::Vibe, &spec(dir.path()));
+        let r = audit(dir.path(), dir.path(), McpTarget::Vibe, &spec(dir.path())).unwrap();
         assert!(r.skills_broken, "report: {:?}", r.issues_human());
     }
 
@@ -506,7 +613,7 @@ mod tests {
         fs::create_dir_all(mempath.parent().unwrap()).unwrap();
         std::os::unix::fs::symlink(&canonical, &mempath).unwrap();
 
-        let r = audit(dir.path(), dir.path(), McpTarget::Vibe, &spec(dir.path()));
+        let r = audit(dir.path(), dir.path(), McpTarget::Vibe, &spec(dir.path())).unwrap();
         assert!(
             r.recursive_symlink_in_memory,
             "report: {:?}",
@@ -529,10 +636,10 @@ mod tests {
             skills_broken: true,
             ..Default::default()
         };
-        let actions = repair_symlinks(dir.path(), dir.path(), McpTarget::Vibe, &drift);
+        let actions = repair_symlinks(dir.path(), dir.path(), McpTarget::Vibe, &drift).unwrap();
         assert!(actions.iter().any(|a| a.contains("repointed")));
 
-        let r = audit(dir.path(), dir.path(), McpTarget::Vibe, &spec(dir.path()));
+        let r = audit(dir.path(), dir.path(), McpTarget::Vibe, &spec(dir.path())).unwrap();
         assert!(
             !r.skills_broken,
             "report after repair: {:?}",
@@ -552,7 +659,7 @@ mod tests {
             recursive_symlink_in_memory: true,
             ..Default::default()
         };
-        let actions = repair_symlinks(dir.path(), dir.path(), McpTarget::Vibe, &drift);
+        let actions = repair_symlinks(dir.path(), dir.path(), McpTarget::Vibe, &drift).unwrap();
         assert!(actions.iter().any(|a| a.contains("removed recursive")));
         assert!(!recursive.exists());
     }
@@ -562,7 +669,7 @@ mod tests {
         // Claude installed (~/.claude exists), hook absent.
         let dir = tempdir().unwrap();
         fs::create_dir_all(dir.path().join(".claude")).unwrap();
-        let r = audit(dir.path(), dir.path(), McpTarget::Claude, &spec(dir.path()));
+        let r = audit(dir.path(), dir.path(), McpTarget::Claude, &spec(dir.path())).unwrap();
         assert!(
             r.gym_hook_missing,
             "expected gym_hook_missing, got: {:?}",
@@ -581,7 +688,7 @@ mod tests {
             crate::infect::hooks::GYM_HOOK_SOURCE,
         )
         .unwrap();
-        let r = audit(dir.path(), dir.path(), McpTarget::Claude, &spec(dir.path()));
+        let r = audit(dir.path(), dir.path(), McpTarget::Claude, &spec(dir.path())).unwrap();
         assert!(!r.gym_hook_missing);
         assert!(!r.gym_hook_divergent);
     }
@@ -595,7 +702,7 @@ mod tests {
             b"// stale content",
         )
         .unwrap();
-        let r = audit(dir.path(), dir.path(), McpTarget::Claude, &spec(dir.path()));
+        let r = audit(dir.path(), dir.path(), McpTarget::Claude, &spec(dir.path())).unwrap();
         assert!(r.gym_hook_divergent);
     }
 
@@ -604,9 +711,84 @@ mod tests {
         // Codex has no HookSlot — hook fields always false.
         let dir = tempdir().unwrap();
         fs::create_dir_all(dir.path().join(".codex")).unwrap();
-        let r = audit(dir.path(), dir.path(), McpTarget::Codex, &spec(dir.path()));
+        let r = audit(dir.path(), dir.path(), McpTarget::Codex, &spec(dir.path())).unwrap();
         assert!(!r.gym_hook_missing);
         assert!(!r.gym_hook_divergent);
+    }
+
+    #[test]
+    fn drift_audit_fails_closed_on_corrupt_or_incomplete_revocation_state() {
+        let dir = tempdir().unwrap();
+        let state_path = crate::infect::memory::state::state_file_path(dir.path(), None);
+        fs::create_dir_all(state_path.parent().unwrap()).unwrap();
+        fs::write(&state_path, r#"{"schemaVersion": 1}"#).unwrap();
+
+        let err = audit(dir.path(), dir.path(), McpTarget::Claude, &spec(dir.path())).unwrap_err();
+        assert!(
+            err.to_string().contains("malformed") || err.to_string().contains("incomplete"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn drift_audit_keeps_memory_only_and_global_markers_distinct_and_checks_full_hash() {
+        let dir = tempdir().unwrap();
+        let canonical = crate::infect::canonical_bootstrap_path(dir.path());
+        fs::create_dir_all(canonical.parent().unwrap()).unwrap();
+        fs::write(&canonical, "# Canonical bootstrap\n").unwrap();
+
+        let claude_md = dir.path().join(".claude/CLAUDE.md");
+        fs::create_dir_all(claude_md.parent().unwrap()).unwrap();
+
+        // 1. Only a `makakoo:infect-memory` block (with no ledger entry) must NOT satisfy global bootstrap.
+        fs::write(
+            &claude_md,
+            "<!-- makakoo:infect-memory START v1 -->\nmemory only\n<!-- makakoo:infect-memory END -->\n",
+        )
+        .unwrap();
+        let r1 = audit(dir.path(), dir.path(), McpTarget::Claude, &spec(dir.path())).unwrap();
+        assert!(
+            r1.bootstrap_missing,
+            "makakoo:infect-memory must never masquerade as harvey:infect-global"
+        );
+
+        // 2. A damaged global block retaining the marker substring must NOT count as clean.
+        fs::write(
+            &claude_md,
+            "<!-- harvey:infect-global START v12 -->\ndamaged body\n<!-- harvey:infect-global END -->\n",
+        )
+        .unwrap();
+        let r2 = audit(dir.path(), dir.path(), McpTarget::Claude, &spec(dir.path())).unwrap();
+        assert!(
+            r2.bootstrap_missing,
+            "damaged global block retaining marker substring must fail full-hash check"
+        );
+
+        // 3. Exact canonical global pointer block passes full-hash check.
+        let exact = render_markdown_block(&render_pointer_body(&canonical));
+        fs::write(&claude_md, exact).unwrap();
+        let r3 = audit(dir.path(), dir.path(), McpTarget::Claude, &spec(dir.path())).unwrap();
+        assert!(
+            !r3.bootstrap_missing,
+            "exact canonical global pointer block must pass full-hash check"
+        );
+    }
+
+    #[test]
+    fn drift_audit_reports_revoked_host_as_revoked_never_missing() {
+        let dir = tempdir().unwrap();
+        crate::infect::memory::state::mutate_state(dir.path(), None, |st| {
+            st.set_revoked("codex", "uninfect-memory-only");
+            Ok(())
+        })
+        .unwrap();
+
+        let r = audit(dir.path(), dir.path(), McpTarget::Codex, &spec(dir.path())).unwrap();
+        assert!(r.memory_revoked);
+        assert!(
+            !r.bootstrap_missing,
+            "revoked host must never be reported as bootstrap-missing"
+        );
     }
 
     #[test]

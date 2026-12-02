@@ -62,7 +62,8 @@ impl TestSandbox {
             .env_remove("CLAUDE_CONFIG_DIR")
             .env_remove("OPENCODE_CONFIG")
             .env_remove("OPENCODE_HOME")
-            .env_remove("XDG_CONFIG_HOME");
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_STATE_HOME");
         c
     }
 
@@ -298,7 +299,10 @@ fn opencode_path_resolution_honors_env_precedence() {
     assert!(fs::read_to_string(&oc_cfg_file)
         .unwrap()
         .contains("[makakoo:infect-memory v1]"));
-    assert_eq!(fs::read_to_string(oc_home.join("opencode.json")).unwrap(), "{}\n");
+    assert_eq!(
+        fs::read_to_string(oc_home.join("opencode.json")).unwrap(),
+        "{}\n"
+    );
     assert_eq!(
         fs::read_to_string(xdg_dir.join("opencode/opencode.json")).unwrap(),
         "{}\n"
@@ -474,7 +478,11 @@ fn undo_preserves_user_edits_elsewhere_and_conflicts_on_edited_owned_block() {
     .unwrap();
 
     let oc_after = fs::read_to_string(&opencode_json).unwrap();
-    fs::write(&opencode_json, oc_after.replace("\"dark\"", "\"solarized\"")).unwrap();
+    fs::write(
+        &opencode_json,
+        oc_after.replace("\"dark\"", "\"solarized\""),
+    )
+    .unwrap();
 
     // Undo removes ONLY Makakoo's entry and preserves user edits.
     assert_ok(&sb.run(&[
@@ -548,9 +556,9 @@ fn undo_preserves_user_edits_elsewhere_and_conflicts_on_edited_owned_block() {
     assert_eq!(fs::read_to_string(&claude_md).unwrap(), claude_tampered);
     assert_eq!(fs::read_to_string(&opencode_json).unwrap(), oc_tampered);
 
-    // State file still records both hosts revoked despite conflict.
+    // State file still records both hosts revoked despite conflict (HOME-scoped).
     let state: Value = serde_json::from_str(
-        &fs::read_to_string(sb.makakoo_home.join("state/memory-infect.json")).unwrap(),
+        &fs::read_to_string(sb.home.join(".local/state/makakoo/memory-infect.json")).unwrap(),
     )
     .unwrap();
     assert!(state["revocations"].get("claude").is_some());
@@ -575,8 +583,8 @@ fn revoked_host_is_not_readded_by_global_infect_or_watchdog_after_relaunch() {
     assert_ok(&sb.run(&["uninfect", "--memory-only", "--host", "codex"]));
     assert!(!sb.home.join("AGENTS.md").exists());
 
-    // State file exists under MAKAKOO_HOME with mode 0600.
-    let state_path = sb.makakoo_home.join("state/memory-infect.json");
+    // State file exists under HOME-scoped XDG state dir with mode 0600.
+    let state_path = sb.home.join(".local/state/makakoo/memory-infect.json");
     assert!(state_path.exists());
     #[cfg(unix)]
     assert_eq!(
@@ -616,6 +624,7 @@ fn revoked_host_is_not_readded_by_global_infect_or_watchdog_after_relaunch() {
         let py_out = Command::new("python3")
             .arg(&watchdog_script)
             .env("HOME", &sb.home)
+            .env_remove("XDG_STATE_HOME")
             .env("MAKAKOO_HOME", &sb.makakoo_home)
             .env("HARVEY_HOME", &sb.makakoo_home)
             .env(
@@ -737,7 +746,10 @@ fn refuses_fifo_and_symlinks_outside_approved_roots_without_blocking_or_writing(
     ]);
     assert_eq!(out.status.code(), Some(1));
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("non-regular"), "expected FIFO refusal: {stdout}");
+    assert!(
+        stdout.contains("non-regular"),
+        "expected FIFO refusal: {stdout}"
+    );
     assert!(
         stdout.contains("outside approved roots"),
         "expected symlink refusal: {stdout}"
@@ -748,7 +760,10 @@ fn refuses_fifo_and_symlinks_outside_approved_roots_without_blocking_or_writing(
     );
 
     // Outside targets remain untouched.
-    assert_eq!(fs::read_to_string(&outside_claude).unwrap(), "DO NOT TOUCH\n");
+    assert_eq!(
+        fs::read_to_string(&outside_claude).unwrap(),
+        "DO NOT TOUCH\n"
+    );
     assert!(!outside_gemini_dir.join("GEMINI.md").exists());
     assert!(!sb.outside.join("does-not-exist.json").exists());
 }
@@ -822,10 +837,19 @@ fn verify_is_strictly_read_only_and_reports_all_four_statuses() {
             )
         })
         .collect();
-    assert_eq!(statuses.get("codex").map(String::as_str), Some("configured"));
+    assert_eq!(
+        statuses.get("codex").map(String::as_str),
+        Some("configured")
+    );
     assert_eq!(statuses.get("claude").map(String::as_str), Some("conflict"));
-    assert_eq!(statuses.get("gemini").map(String::as_str), Some("not-owned"));
-    assert_eq!(statuses.get("opencode").map(String::as_str), Some("missing"));
+    assert_eq!(
+        statuses.get("gemini").map(String::as_str),
+        Some("not-owned")
+    );
+    assert_eq!(
+        statuses.get("opencode").map(String::as_str),
+        Some("missing")
+    );
 
     // Read-only invariant: zero changes anywhere in HOME or MAKAKOO_HOME.
     assert_eq!(snapshot_tree(&sb.home), home_before);
@@ -903,7 +927,10 @@ fn cli_flag_validation_rejects_invalid_memory_only_combinations() {
     // --memory-only without --host
     assert_eq!(sb.run(&["infect", "--memory-only"]).status.code(), Some(2));
     // --host without --memory-only
-    assert_eq!(sb.run(&["infect", "--host", "codex"]).status.code(), Some(2));
+    assert_eq!(
+        sb.run(&["infect", "--host", "codex"]).status.code(),
+        Some(2)
+    );
     // unsupported host (e.g. opencode2 or unknown)
     assert_eq!(
         sb.run(&["infect", "--memory-only", "--host", "opencode2"])
@@ -911,15 +938,24 @@ fn cli_flag_validation_rejects_invalid_memory_only_combinations() {
             .code(),
         Some(2)
     );
-    // --memory-only combined with --global
+    // --memory-only combined with --global or --remove
     assert_eq!(
         sb.run(&["infect", "--memory-only", "--global", "--host", "codex"])
             .status
             .code(),
         Some(2)
     );
+    assert_eq!(
+        sb.run(&["infect", "--memory-only", "--remove", "--host", "codex"])
+            .status
+            .code(),
+        Some(2)
+    );
     // uninfect --memory-only without --host
-    assert_eq!(sb.run(&["uninfect", "--memory-only"]).status.code(), Some(2));
+    assert_eq!(
+        sb.run(&["uninfect", "--memory-only"]).status.code(),
+        Some(2)
+    );
     // uninfect --memory-only with --target
     assert_eq!(
         sb.run(&[
@@ -945,28 +981,25 @@ fn cli_recovers_dead_owner_per_file_lock() {
     fs::write(&agents_md, "# Existing\n").unwrap();
 
     // Obtain a guaranteed-dead PID by spawning and reaping a trivial child.
-    let mut child = Command::new("/bin/sh").args(["-c", "exit 0"]).spawn().unwrap();
+    let mut child = Command::new("/bin/sh")
+        .args(["-c", "exit 0"])
+        .spawn()
+        .unwrap();
     let dead_pid = child.id();
     let _ = child.wait();
 
-    // Determine current hostname matching libc::gethostname.
-    let mut buf = [0u8; 256];
-    let rc = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) };
-    assert_eq!(rc, 0);
-    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    let host_id = String::from_utf8_lossy(&buf[..end]).trim().to_string();
-
     let real_agents = fs::canonicalize(&agents_md).unwrap();
     let lock_key = sha256_bytes(real_agents.to_string_lossy().as_bytes());
-    let lock_dir = sb.makakoo_home.join("state/locks");
+    let lock_dir = sb.home.join(".local/state/agent-config-locks");
     fs::create_dir_all(&lock_dir).unwrap();
     let lock_path = lock_dir.join(format!("{lock_key}.lock"));
+    // Shared v1 lock record with a dead PID and stale bootId.
     let stale = serde_json::json!({
-        "hostIdentity": host_id,
+        "v": 1,
+        "tool": "makakoo",
         "pid": dead_pid,
-        "processStartIdentity": "stale-start-identity",
-        "token": "dead-cli-token",
-        "acquiredAt": "2026-12-02T00:00:00Z"
+        "bootId": "0.000000",
+        "startTimeMs": 1
     });
     fs::write(&lock_path, serde_json::to_vec(&stale).unwrap()).unwrap();
 
@@ -978,4 +1011,405 @@ fn cli_recovers_dead_owner_per_file_lock() {
         !lock_path.exists(),
         "recovered lock file must be cleaned up after completion"
     );
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 8. CW-4.1 RED review fix round regression proofs
+// ═══════════════════════════════════════════════════════════════════════════
+
+#[cfg(unix)]
+#[test]
+fn codex_p1_1_confinement_blocks_codex_symlink_to_claude_and_regular_file_dotdir_is_absent() {
+    let sb = TestSandbox::new();
+    fs::create_dir_all(sb.home.join(".claude")).unwrap();
+    let claude_md = sb.home.join(".claude/CLAUDE.md");
+    fs::write(&claude_md, "# Claude private\n").unwrap();
+
+    // Case 1: ~/AGENTS.md -> ~/.claude/CLAUDE.md must be refused and leave Claude untouched.
+    fs::create_dir_all(sb.home.join(".codex")).unwrap();
+    std::os::unix::fs::symlink(&claude_md, sb.home.join("AGENTS.md")).unwrap();
+    let out = sb.run(&["infect", "--memory-only", "--host", "codex"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(
+        fs::read_to_string(&claude_md).unwrap(),
+        "# Claude private\n"
+    );
+
+    // Case 2: No Codex binary, no slot, regular file ~/.codex -> Absent, ~/AGENTS.md NOT created.
+    fs::remove_file(sb.home.join("AGENTS.md")).unwrap();
+    fs::remove_dir(sb.home.join(".codex")).unwrap();
+    fs::write(sb.home.join(".codex"), "just a regular file\n").unwrap();
+    let out2 = sb.run(&["infect", "--memory-only", "--host", "codex"]);
+    let stdout2 = assert_ok(&out2);
+    assert!(
+        stdout2.contains("absent"),
+        "expected absent, got:\n{stdout2}"
+    );
+    assert!(!sb.home.join("AGENTS.md").exists());
+}
+
+#[test]
+fn codex_p1_4_scoped_codex_then_global_then_scoped_undo_reports_residual_wiring() {
+    let sb = TestSandbox::new();
+    fs::create_dir_all(sb.home.join(".codex")).unwrap();
+    fs::write(sb.home.join(".codex/config.toml"), "model = \"gpt-5\"\n").unwrap();
+
+    // 1. Scoped memory-only install on Codex.
+    assert_ok(&sb.run(&["infect", "--memory-only", "--host", "codex"]));
+    assert!(fs::read_to_string(sb.home.join("AGENTS.md"))
+        .unwrap()
+        .contains("makakoo:infect-memory"));
+
+    // 2. Global infect adds legacy bootstrap + model_instructions_file alongside.
+    let _g = sb.run(&["infect", "--global"]);
+    let agents_mid = fs::read_to_string(sb.home.join("AGENTS.md")).unwrap();
+    assert!(agents_mid.contains("harvey:infect-global"));
+    assert!(fs::read_to_string(sb.home.join(".codex/config.toml"))
+        .unwrap()
+        .contains("model_instructions_file"));
+
+    // 3. Scoped undo removes ONLY our owned memory-only block, leaves legacy wiring
+    //    untouched, and reports residual wiring in both uninfect and verify!
+    let u_out = assert_ok(&sb.run(&["uninfect", "--memory-only", "--host", "codex"]));
+    assert!(
+        u_out.contains("legacy-bootstrap-present"),
+        "uninfect must report legacy-bootstrap-present:\n{u_out}"
+    );
+    assert!(
+        u_out.contains("codex-model-instructions-present"),
+        "uninfect must report codex-model-instructions-present:\n{u_out}"
+    );
+    let agents_after = fs::read_to_string(sb.home.join("AGENTS.md")).unwrap();
+    assert!(!agents_after.contains("makakoo:infect-memory"));
+    assert!(
+        agents_after.contains("harvey:infect-global"),
+        "revocation must never delete unmanaged legacy bootstrap"
+    );
+    assert!(
+        fs::read_to_string(sb.home.join(".codex/config.toml"))
+            .unwrap()
+            .contains("model_instructions_file"),
+        "revocation must never silently delete model_instructions_file"
+    );
+
+    let v_out = sb.run(&[
+        "infect",
+        "--memory-only",
+        "--verify",
+        "--json",
+        "--host",
+        "codex",
+    ]);
+    let v_json: Value = serde_json::from_slice(&v_out.stdout).unwrap();
+    let wiring: Vec<&str> = v_json["hosts"][0]["residualWiring"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(wiring.contains(&"legacy-bootstrap-present"));
+    assert!(wiring.contains(&"codex-model-instructions-present"));
+}
+
+#[test]
+fn codex_p1_5_incomplete_and_mistyped_state_fails_closed_across_cli_commands() {
+    let sb = TestSandbox::new();
+    fs::create_dir_all(sb.home.join(".claude")).unwrap();
+    fs::create_dir_all(sb.home.join(".codex")).unwrap();
+    let cfg = sb.home.join(".codex/config.toml");
+    fs::write(&cfg, "model_instructions_file = \"/keep/me.md\"\n").unwrap();
+
+    let state_path = sb.home.join(".local/state/makakoo/memory-infect.json");
+    fs::create_dir_all(state_path.parent().unwrap()).unwrap();
+
+    for bad in [
+        r#"{"schemaVersion": 1}"#,
+        r#"{"schemaVersion": true, "entries": "bad"}"#,
+    ] {
+        fs::write(&state_path, bad).unwrap();
+        assert!(
+            !sb.run(&["infect", "--global"]).status.success(),
+            "infect --global must fail closed on {bad}"
+        );
+        assert!(
+            !sb.run(&["infect", "--verify", "--json"]).status.success(),
+            "infect --verify must fail closed on {bad}"
+        );
+        assert!(
+            !sb.run(&["infect", "--memory-only", "--host", "claude"])
+                .status
+                .success(),
+            "scoped infect must fail closed on {bad}"
+        );
+        assert!(!sb.home.join(".claude/CLAUDE.md").exists());
+        assert_eq!(
+            fs::read_to_string(&cfg).unwrap(),
+            "model_instructions_file = \"/keep/me.md\"\n",
+            "existing model_instructions_file must not be removed on invalid state"
+        );
+    }
+}
+
+#[test]
+fn codex_p1_6_changing_makakoo_home_does_not_hide_prior_revocation() {
+    let sb = TestSandbox::new();
+    fs::create_dir_all(sb.home.join(".codex")).unwrap();
+    fs::create_dir_all(sb.home.join(".claude")).unwrap();
+
+    // Install + revoke codex under MAKAKOO_HOME #1.
+    assert_ok(&sb.run(&["infect", "--memory-only", "--host", "codex"]));
+    assert_ok(&sb.run(&["uninfect", "--memory-only", "--host", "codex"]));
+    assert!(!sb.home.join("AGENTS.md").exists());
+
+    // Switch to brand-new MAKAKOO_HOME #2 while keeping the same HOME.
+    let mh2 = sb.outside.join("makakoo-second-home");
+    fs::create_dir_all(&mh2).unwrap();
+    let _out = sb.run_with_env(
+        &["infect", "--global"],
+        &[("MAKAKOO_HOME", &mh2), ("HARVEY_HOME", &mh2)],
+    );
+    assert!(
+        !sb.home.join("AGENTS.md").exists(),
+        "changing MAKAKOO_HOME must NOT bypass prior revocation for codex"
+    );
+    assert!(sb.home.join(".claude/CLAUDE.md").exists());
+}
+
+#[test]
+fn codex_p1_7_edited_undo_exactness_and_relocation_conflict_via_cli() {
+    let sb = TestSandbox::new();
+    fs::create_dir_all(sb.home.join(".claude")).unwrap();
+    fs::create_dir_all(sb.home.join(".config/opencode")).unwrap();
+
+    // 1. Markdown: start with "A\n\n", infect, append "B", undo -> exact "A\n\nB".
+    let claude_md = sb.home.join(".claude/CLAUDE.md");
+    fs::write(&claude_md, "A\n\n").unwrap();
+    assert_ok(&sb.run(&["infect", "--memory-only", "--host", "claude"]));
+    let after_md = fs::read_to_string(&claude_md).unwrap();
+    fs::write(&claude_md, format!("{after_md}B")).unwrap();
+    assert_ok(&sb.run(&["uninfect", "--memory-only", "--host", "claude"]));
+    assert_eq!(fs::read_to_string(&claude_md).unwrap(), "A\n\nB");
+
+    // 2. OpenCode: "instructions":[   ], infect, edit unrelated key, undo -> keeps spaces!
+    let oc_json = sb.home.join(".config/opencode/opencode.json");
+    fs::write(&oc_json, "{\"theme\":\"dark\",\"instructions\":[   ]}").unwrap();
+    assert_ok(&sb.run(&["infect", "--memory-only", "--host", "opencode"]));
+    let after_oc = fs::read_to_string(&oc_json).unwrap();
+    fs::write(&oc_json, after_oc.replace("\"dark\"", "\"light\"")).unwrap();
+    assert_ok(&sb.run(&["uninfect", "--memory-only", "--host", "opencode"]));
+    assert_eq!(
+        fs::read_to_string(&oc_json).unwrap(),
+        "{\"theme\":\"light\",\"instructions\":[   ]}"
+    );
+
+    // 3. Relocating an unchanged Markdown block -> conflict in verify and uninfect.
+    fs::write(&claude_md, "# Top\n\n# Bottom\n").unwrap();
+    assert_ok(&sb.run(&["infect", "--memory-only", "--host", "claude"]));
+    let installed = fs::read_to_string(&claude_md).unwrap();
+    let start = installed.find("<!-- makakoo:infect-memory START").unwrap();
+    let end = installed
+        .find("<!-- makakoo:infect-memory END -->")
+        .unwrap()
+        + "<!-- makakoo:infect-memory END -->".len();
+    let block = &installed[start..end];
+    let relocated = format!("{block}\n\n# Top\n\n# Bottom\n");
+    fs::write(&claude_md, &relocated).unwrap();
+
+    let v_out = sb.run(&[
+        "infect",
+        "--memory-only",
+        "--verify",
+        "--json",
+        "--host",
+        "claude",
+    ]);
+    assert_eq!(v_out.status.code(), Some(1));
+    let v_json: Value = serde_json::from_slice(&v_out.stdout).unwrap();
+    assert_eq!(v_json["hosts"][0]["status"], "conflict");
+
+    let u_out = sb.run(&["uninfect", "--memory-only", "--host", "claude"]);
+    assert_eq!(u_out.status.code(), Some(1));
+    assert_eq!(fs::read_to_string(&claude_md).unwrap(), relocated);
+}
+
+#[cfg(unix)]
+#[test]
+fn watchdog_real_binary_heals_authorized_memory_only_host_via_scoped_repair() {
+    let sb = TestSandbox::new();
+    fs::create_dir_all(sb.home.join(".claude")).unwrap();
+    fs::create_dir_all(sb.home.join(".codex")).unwrap();
+    fs::create_dir_all(sb.makakoo_home.join("data/auto-memory")).unwrap();
+
+    // Authorize claude memory-only, revoke codex.
+    let claude_md = sb.home.join(".claude/CLAUDE.md");
+    fs::write(&claude_md, "# Claude notes\n").unwrap();
+    assert_ok(&sb.run(&["infect", "--memory-only", "--host", "claude"]));
+    assert_ok(&sb.run(&["infect", "--memory-only", "--host", "codex"]));
+    assert_ok(&sb.run(&["uninfect", "--memory-only", "--host", "codex"]));
+
+    // Delete claude's memory-only block to simulate drift.
+    fs::write(&claude_md, "# Claude notes\n").unwrap();
+
+    let watchdog_script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("plugins-core/watchdog-infect/watchdog.py");
+    let py_out = Command::new("python3")
+        .arg(&watchdog_script)
+        .env("HOME", &sb.home)
+        .env_remove("XDG_STATE_HOME")
+        .env("MAKAKOO_HOME", &sb.makakoo_home)
+        .env("HARVEY_HOME", &sb.makakoo_home)
+        .env(
+            "PATH",
+            format!(
+                "{}:/usr/bin:/bin",
+                makakoo_bin().parent().unwrap().display()
+            ),
+        )
+        .output()
+        .expect("failed to execute watchdog.py");
+    assert!(
+        py_out.status.code() == Some(0) || py_out.status.code() == Some(1),
+        "watchdog failed unexpectedly: {:?}",
+        py_out
+    );
+
+    // Claude MUST be healed with scoped `makakoo:infect-memory`, NOT legacy `harvey:infect-global`!
+    let claude_after = fs::read_to_string(&claude_md).unwrap();
+    assert!(
+        claude_after.contains("<!-- makakoo:infect-memory START v1 -->"),
+        "watchdog must heal authorized memory-only host via scoped repair:\n{claude_after}"
+    );
+    assert!(
+        !claude_after.contains("harvey:infect-global"),
+        "watchdog must NOT inject legacy global bootstrap into a memory-only host:\n{claude_after}"
+    );
+    // Revoked codex MUST remain untouched.
+    assert!(!sb.home.join("AGENTS.md").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn plain_and_global_infect_without_revocation_state_match_origin_main_byte_for_byte() {
+    // Regression proof against golden fixture captured from `origin/main` (`082115d`).
+    let golden_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/origin_main_infect_golden.json");
+    let golden: Value = serde_json::from_str(
+        &fs::read_to_string(&golden_path).expect("missing origin/main golden fixture"),
+    )
+    .unwrap();
+
+    let tracked_slots = [
+        ".claude/CLAUDE.md",
+        ".gemini/GEMINI.md",
+        "AGENTS.md",
+        ".config/opencode/opencode.json",
+        ".vibe/instructions.md",
+        ".cursor/rules.md",
+        ".qwen/QWEN.md",
+        ".pi/AGENTS.md",
+        ".kimi/agents/makakoo/agent.yaml",
+        ".codex/config.toml",
+        ".claude.json",
+        ".gemini/settings.json",
+        ".vibe/config.toml",
+        ".qwen/settings.json",
+        ".cursor/mcp.json",
+    ];
+
+    for (key, args) in [
+        ("plain_infect", vec!["infect"]),
+        ("global_infect", vec!["infect", "--global"]),
+    ] {
+        let sb = TestSandbox::new();
+        for d in [
+            ".claude",
+            ".gemini",
+            ".codex",
+            ".config/opencode",
+            ".vibe",
+            ".cursor",
+            ".qwen",
+            ".pi",
+            ".kimi/agents/makakoo",
+        ] {
+            fs::create_dir_all(sb.home.join(d)).unwrap();
+        }
+        fs::create_dir_all(sb.makakoo_home.join("data/auto-memory")).unwrap();
+        fs::create_dir_all(sb.makakoo_home.join("skills-shared")).unwrap();
+
+        fs::write(
+            sb.home.join(".claude/CLAUDE.md"),
+            "# User Claude Notes\n\nKeep me.\n",
+        )
+        .unwrap();
+        fs::write(sb.home.join("AGENTS.md"), "# User Codex Notes\n").unwrap();
+        fs::write(
+            sb.home.join(".config/opencode/opencode.json"),
+            "{\n  \"theme\": \"dark\",\n  \"instructions\": [\n    \"custom.md\"\n  ]\n}\n",
+        )
+        .unwrap();
+        fs::write(sb.home.join(".codex/config.toml"), "model = \"gpt-5\"\n").unwrap();
+        fs::write(sb.home.join(".claude.json"), "{\"mcpServers\": {}}\n").unwrap();
+        fs::write(sb.home.join(".gemini/settings.json"), "{}\n").unwrap();
+
+        let fake_mcp = sb.bin_dir.join("makakoo-mcp");
+        fs::write(&fake_mcp, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&fake_mcp, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let out = sb
+            .cmd(&args)
+            .env("MAKAKOO_MCP_BIN", &fake_mcp)
+            .env("LC_ALL", "C")
+            .output()
+            .expect("failed to run makakoo");
+
+        let expected_code = golden[key]["exit_code"].as_i64().unwrap() as i32;
+        assert_eq!(
+            out.status.code(),
+            Some(expected_code),
+            "{key}: exit status diverged from origin/main\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+
+        let home_str = sb.home.to_string_lossy().to_string();
+        let mh_str = sb.makakoo_home.to_string_lossy().to_string();
+        let mcp_str = fake_mcp.to_string_lossy().to_string();
+        let norm = |s: String| -> String {
+            s.replace(&mh_str, "<MAKAKOO_HOME>")
+                .replace(&mcp_str, "<MAKAKOO_MCP_BIN>")
+                .replace(&home_str, "<HOME>")
+        };
+
+        let expected_files = golden[key]["files"].as_object().unwrap();
+        for rel in tracked_slots {
+            let p = sb.home.join(rel);
+            let actual = if p.exists() {
+                Some(norm(fs::read_to_string(&p).unwrap()))
+            } else {
+                None
+            };
+            let expected = expected_files[rel].as_str().map(str::to_string);
+            assert_eq!(
+                actual, expected,
+                "{key}: byte mismatch vs origin/main for slot {rel}"
+            );
+        }
+
+        let bs_path = sb.makakoo_home.join("bootstrap/global.md");
+        let actual_bs = if bs_path.exists() {
+            Some(norm(fs::read_to_string(&bs_path).unwrap()))
+        } else {
+            None
+        };
+        let expected_bs = expected_files["<MAKAKOO_HOME>/bootstrap/global.md"]
+            .as_str()
+            .map(str::to_string);
+        assert_eq!(
+            actual_bs, expected_bs,
+            "{key}: byte mismatch vs origin/main for canonical bootstrap/global.md"
+        );
+    }
 }
