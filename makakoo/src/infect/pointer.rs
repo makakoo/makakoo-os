@@ -163,7 +163,12 @@ mod tests {
                 !lower.contains("sebastian"),
                 "hardcoded username leaked: {text}"
             );
-            assert!(text.contains("/tmp/custom-makakoo/data/auto-memory/MEMORY.md"));
+            let memory_md = mh.join("data").join("auto-memory").join("MEMORY.md");
+            assert!(
+                text.contains(&memory_md.display().to_string()),
+                "pointer must name {}: {text}",
+                memory_md.display()
+            );
             assert!(text.contains("makakoo sync"));
         }
         assert!(!oc.contains('\n'), "opencode pointer must stay single-line");

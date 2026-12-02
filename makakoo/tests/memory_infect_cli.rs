@@ -883,13 +883,12 @@ fn verify_on_fresh_home_creates_no_state_or_lock_files() {
 #[cfg(unix)]
 #[test]
 fn built_memory_pointers_contain_no_hardcoded_user_path_when_rooted_in_tmp() {
+    // The sandbox may itself live under /Users/ (GitHub's macOS runners keep
+    // temp dirs in /Users/runner/work/_temp), so assert against the specific
+    // developer path that used to be hardcoded, and require that every
+    // pointer is rooted in this sandbox.
     let sb = TestSandbox::new();
-    // On macOS TempDir lives under /private/var/folders/..., never /Users/.
-    assert!(
-        !sb.home.to_string_lossy().contains("/Users/"),
-        "test sandbox unexpectedly under /Users/: {}",
-        sb.home.display()
-    );
+    let sandbox_memory = sb.makakoo_home.to_string_lossy().into_owned();
     sb.install_fake_binary("codex");
     sb.install_fake_binary("opencode");
 
@@ -906,8 +905,12 @@ fn built_memory_pointers_contain_no_hardcoded_user_path_when_rooted_in_tmp() {
     let oc_json = fs::read_to_string(sb.home.join(".config/opencode/opencode.json")).unwrap();
     for content in [&codex_md, &oc_json] {
         assert!(
-            !content.contains("/Users/"),
-            "hardcoded /Users/ path found in built pointer:\n{content}"
+            !content.contains("/Users/sebastian") && !content.contains("-Users-sebastian"),
+            "hardcoded developer path found in built pointer:\n{content}"
+        );
+        assert!(
+            content.contains(&sandbox_memory),
+            "pointer not rooted in the sandbox MAKAKOO_HOME {sandbox_memory}:\n{content}"
         );
         assert!(
             !content.to_ascii_lowercase().contains("sebastian"),

@@ -281,31 +281,39 @@ mod tests {
     #[test]
     fn opencode_path_resolution_follows_precedence() {
         use std::path::Path;
-        let home = Path::new("/tmp/test-home");
-        let xdg = Path::new("/tmp/xdg");
-        let oc_home = Path::new("/tmp/oc-home");
-        let oc_cfg = Path::new("/tmp/custom/oc.json");
+        // Absolute on every platform ("/tmp/..." has no drive letter on Windows,
+        // so it is relative there and XDG rules would rightly ignore it).
+        let root = if cfg!(windows) {
+            PathBuf::from(r"C:\tmp")
+        } else {
+            PathBuf::from("/tmp")
+        };
+        let home = root.join("test-home");
+        let xdg = root.join("xdg");
+        let oc_home = root.join("oc-home");
+        let oc_cfg = root.join("custom").join("oc.json");
+        let default_cfg = home.join(".config").join("opencode").join("opencode.json");
 
         assert_eq!(
-            resolve_opencode_config_path(home, Some(oc_cfg), Some(oc_home), Some(xdg)),
-            PathBuf::from("/tmp/custom/oc.json")
+            resolve_opencode_config_path(&home, Some(&oc_cfg), Some(&oc_home), Some(&xdg)),
+            oc_cfg
         );
         assert_eq!(
-            resolve_opencode_config_path(home, None, Some(oc_home), Some(xdg)),
-            PathBuf::from("/tmp/oc-home/opencode.json")
+            resolve_opencode_config_path(&home, None, Some(&oc_home), Some(&xdg)),
+            oc_home.join("opencode.json")
         );
         assert_eq!(
-            resolve_opencode_config_path(home, None, None, Some(xdg)),
-            PathBuf::from("/tmp/xdg/opencode/opencode.json")
+            resolve_opencode_config_path(&home, None, None, Some(&xdg)),
+            xdg.join("opencode").join("opencode.json")
         );
         // Relative XDG_CONFIG_HOME is ignored per XDG Base Directory Specification.
         assert_eq!(
-            resolve_opencode_config_path(home, None, None, Some(Path::new("relative/xdg"))),
-            PathBuf::from("/tmp/test-home/.config/opencode/opencode.json")
+            resolve_opencode_config_path(&home, None, None, Some(Path::new("relative/xdg"))),
+            default_cfg
         );
         assert_eq!(
-            resolve_opencode_config_path(home, None, None, None),
-            PathBuf::from("/tmp/test-home/.config/opencode/opencode.json")
+            resolve_opencode_config_path(&home, None, None, None),
+            default_cfg
         );
     }
 }
