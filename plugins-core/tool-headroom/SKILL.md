@@ -23,7 +23,7 @@ headroom mcp install --agent claude --proxy-url http://127.0.0.1:8787
 ## Workflow
 
 1. Preserve exact high-signal lines first: errors, commands, file paths, hashes, IDs, versions, timestamps.
-2. Compress noisy bulk output with `headroom_compress` when available.
+2. Compress noisy bulk output on the shell side: pipe the narrowed command output to `headroom compress`. Avoid pasting bulk text into the `headroom_compress` MCP tool, because echoing it costs more output tokens than compression saves.
 3. Keep the returned retrieval marker/hash in the conversation or notes.
 4. Call `headroom_retrieve` if the exact original is needed.
 5. Use `headroom_stats` to confirm savings when diagnosing context bloat.
