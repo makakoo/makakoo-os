@@ -31,6 +31,10 @@ pub struct DriftReport {
     pub mcp_stale_path: bool,
     pub mcp_stale_env: bool,
     pub bootstrap_missing: bool,
+    /// Present global `harvey:infect-global` block whose content drifted from
+    /// the current canonical pointer (distinct from `bootstrap_missing`, which
+    /// means no global-infect block exists on disk).
+    pub bootstrap_stale: bool,
     pub memory_broken: bool,
     pub memory_wrong_target: bool,
     pub skills_broken: bool,
@@ -57,6 +61,7 @@ impl DriftReport {
             && !self.mcp_stale_path
             && !self.mcp_stale_env
             && !self.bootstrap_missing
+            && !self.bootstrap_stale
             && !self.memory_broken
             && !self.memory_wrong_target
             && !self.skills_broken
@@ -74,6 +79,7 @@ impl DriftReport {
             self.mcp_stale_path,
             self.mcp_stale_env,
             self.bootstrap_missing,
+            self.bootstrap_stale,
             self.memory_broken,
             self.memory_wrong_target,
             self.skills_broken,
@@ -102,6 +108,9 @@ impl DriftReport {
         }
         if self.bootstrap_missing {
             out.push("bootstrap-missing");
+        }
+        if self.bootstrap_stale {
+            out.push("bootstrap-stale");
         }
         if self.memory_broken {
             out.push("memory-symlink-broken");
@@ -162,30 +171,41 @@ pub fn audit(
 
     // -- Bootstrap presence (strictly distinct from `makakoo:infect-memory`) --
     let bootstrap = home.join(target.bootstrap_rel_path());
-    let has_valid_global_bootstrap =
-        verify_global_bootstrap_block(&bootstrap, target, makakoo_home);
+    let global_state = inspect_global_bootstrap_block(&bootstrap, target, makakoo_home);
 
-    if !revoked_memory && !has_valid_global_bootstrap {
-        // If this host is an authorized memory-only managed host (recorded in
-        // the ledger, not revoked, no global bootstrap), audit ONLY its
-        // memory-only block via full-block SHA-256 hash so watchdog performs
-        // scoped repair instead of clobbering it with `infect --global`.
-        if state.find_entry_for_host(&name_lc).is_some() {
-            if let Some(mem_host) = MemoryHost::parse(&name_lc) {
-                let v = verify_one_host(&path_env, mem_host, &state);
-                match v.status {
-                    VerifyStatus::Configured => {}
-                    VerifyStatus::Missing => r.memory_only_missing = true,
-                    VerifyStatus::Conflict
-                    | VerifyStatus::NotOwned
-                    | VerifyStatus::RevokedBlockPresent
-                    | VerifyStatus::Revoked
-                    | VerifyStatus::Refused => r.memory_only_conflict = true,
+    if !revoked_memory {
+        match global_state {
+            GlobalBootstrapState::PresentClean => {}
+            GlobalBootstrapState::PresentStale => {
+                r.bootstrap_stale = true;
+            }
+            GlobalBootstrapState::Absent => {
+                // If this host is an authorized memory-only managed host
+                // (recorded in the ledger, not revoked, no global bootstrap),
+                // audit ONLY its memory-only block via full-block SHA-256 hash
+                // so watchdog performs consent-checked scoped repair instead of
+                // clobbering it with `infect --global`.
+                if state.find_entry_for_host(&name_lc).is_some() {
+                    if let Some(mem_host) = MemoryHost::parse(&name_lc) {
+                        let v = verify_one_host(&path_env, mem_host, &state);
+                        match v.status {
+                            VerifyStatus::Configured if v.up_to_date => {}
+                            VerifyStatus::Configured | VerifyStatus::Missing => {
+                                r.memory_only_missing = true;
+                            }
+                            VerifyStatus::Unsupported => {}
+                            VerifyStatus::Conflict
+                            | VerifyStatus::NotOwned
+                            | VerifyStatus::RevokedBlockPresent
+                            | VerifyStatus::Revoked
+                            | VerifyStatus::Refused => r.memory_only_conflict = true,
+                        }
+                        return Ok(r);
+                    }
                 }
-                return Ok(r);
+                r.bootstrap_missing = true;
             }
         }
-        r.bootstrap_missing = true;
     }
 
     // -- MCP entry -----------------------------------------------------
@@ -446,19 +466,30 @@ fn recreate_symlink(path: &Path, canonical: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Verify that `path` holds an intact global `harvey:infect-global` bootstrap
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GlobalBootstrapState {
+    Absent,
+    PresentStale,
+    PresentClean,
+}
+
+/// Inspect `path` for an existing global `harvey:infect-global` bootstrap
 /// block (strictly distinct from `makakoo:infect-memory`).
 ///
-/// When the canonical `$MAKAKOO_HOME/bootstrap/global.md` exists, requires an
-/// exact full-block SHA-256 hash match against the rendered v12 pointer block
-/// so damaged blocks that merely retain the marker substring are never called
-/// clean (Triage #2).
-fn verify_global_bootstrap_block(path: &Path, target: McpTarget, makakoo_home: &Path) -> bool {
+/// Distinguishes:
+/// - `PresentClean`: exact full-block SHA-256 match against the canonical pointer
+/// - `PresentStale`: a `harvey:infect-global` block exists on disk but drifted
+/// - `Absent`: file absent, unreadable/malformed, or no global-infect block
+fn inspect_global_bootstrap_block(
+    path: &Path,
+    target: McpTarget,
+    makakoo_home: &Path,
+) -> GlobalBootstrapState {
     let Ok(bytes) = read_regular_file_bytes(path) else {
-        return false;
+        return GlobalBootstrapState::Absent;
     };
     let Ok(raw) = String::from_utf8(bytes) else {
-        return false;
+        return GlobalBootstrapState::Absent;
     };
     let canonical = crate::infect::canonical_bootstrap_path(makakoo_home);
     let canonical_exists = canonical.is_file();
@@ -466,10 +497,10 @@ fn verify_global_bootstrap_block(path: &Path, target: McpTarget, makakoo_home: &
     match target {
         McpTarget::OpenCode => {
             let Ok(insp) = inspect_opencode_json(&raw) else {
-                return false;
+                return GlobalBootstrapState::Absent;
             };
             let (Some(arr), Some(idx)) = (&insp.instructions_array, insp.legacy_elem_idx) else {
-                return false;
+                return GlobalBootstrapState::Absent;
             };
             let elem = &arr.elements[idx];
             let found_slice = &raw[elem.start..elem.end];
@@ -477,29 +508,41 @@ fn verify_global_bootstrap_block(path: &Path, target: McpTarget, makakoo_home: &
                 let expected_entry =
                     render_opencode_entry(&render_pointer_for_opencode(&canonical));
                 let Ok(expected_json) = serde_json::to_string(&expected_entry) else {
-                    return false;
+                    return GlobalBootstrapState::PresentStale;
                 };
-                sha256_hex(found_slice.as_bytes()) == sha256_hex(expected_json.as_bytes())
+                if sha256_hex(found_slice.as_bytes()) == sha256_hex(expected_json.as_bytes()) {
+                    GlobalBootstrapState::PresentClean
+                } else {
+                    GlobalBootstrapState::PresentStale
+                }
+            } else if !found_slice.is_empty() {
+                GlobalBootstrapState::PresentClean
             } else {
-                !found_slice.is_empty()
+                GlobalBootstrapState::PresentStale
             }
         }
         _ => {
             let Ok(insp) = inspect_markdown(&raw) else {
-                return false;
+                return GlobalBootstrapState::Absent;
             };
             let Some((start, end)) = insp.legacy_span else {
-                return false;
+                return GlobalBootstrapState::Absent;
             };
             let found_slice = &raw[start..end];
             if canonical_exists {
                 let expected = render_markdown_block(&render_pointer_body(&canonical));
                 let expected_trimmed = expected.trim_end_matches('\n');
-                sha256_hex(found_slice.as_bytes()) == sha256_hex(expected_trimmed.as_bytes())
-            } else {
+                if sha256_hex(found_slice.as_bytes()) == sha256_hex(expected_trimmed.as_bytes()) {
+                    GlobalBootstrapState::PresentClean
+                } else {
+                    GlobalBootstrapState::PresentStale
+                }
+            } else if found_slice.contains('\n') {
                 // Legacy fallback when canonical global.md is absent (e.g. isolated
                 // pre-v12 unit fixtures): still requires valid paired markers.
-                found_slice.contains('\n')
+                GlobalBootstrapState::PresentClean
+            } else {
+                GlobalBootstrapState::PresentStale
             }
         }
     }
@@ -753,7 +796,8 @@ mod tests {
             "makakoo:infect-memory must never masquerade as harvey:infect-global"
         );
 
-        // 2. A damaged global block retaining the marker substring must NOT count as clean.
+        // 2. A damaged global block retaining the marker substring must NOT count as clean
+        //    and is distinguished as `bootstrap-stale` (present on disk, drifted).
         fs::write(
             &claude_md,
             "<!-- harvey:infect-global START v12 -->\ndamaged body\n<!-- harvey:infect-global END -->\n",
@@ -761,8 +805,8 @@ mod tests {
         .unwrap();
         let r2 = audit(dir.path(), dir.path(), McpTarget::Claude, &spec(dir.path())).unwrap();
         assert!(
-            r2.bootstrap_missing,
-            "damaged global block retaining marker substring must fail full-hash check"
+            r2.bootstrap_stale && !r2.bootstrap_missing && !r2.is_clean(),
+            "damaged global block retaining marker substring must report bootstrap-stale"
         );
 
         // 3. Exact canonical global pointer block passes full-hash check.
@@ -770,7 +814,7 @@ mod tests {
         fs::write(&claude_md, exact).unwrap();
         let r3 = audit(dir.path(), dir.path(), McpTarget::Claude, &spec(dir.path())).unwrap();
         assert!(
-            !r3.bootstrap_missing,
+            !r3.bootstrap_missing && !r3.bootstrap_stale,
             "exact canonical global pointer block must pass full-hash check"
         );
     }

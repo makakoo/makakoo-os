@@ -253,14 +253,25 @@ pub enum Commands {
         ///
         /// With `--memory-only --verify --host <id>... --json` (strictly
         /// read-only), emits `{schemaVersion, mode, clean, hosts: [...]}` with
-        /// one object per requested host containing stable keys:
+        /// exit code 0 when clean and 1 when non-clean. Each host object has
+        /// exact documented keys:
         /// `host` (`codex|claude|gemini|opencode`),
-        /// `status` (`configured|missing|conflict|not-owned|revoked|revoked-block-present|refused`),
+        /// `status` (`configured|missing|conflict|not-owned|revoked|revoked-block-present|refused|unsupported`),
         /// `slotPath` (resolved real path of the host's slot file),
         /// `format` (`markdown|opencode-json`),
-        /// `entry` (block ID `block:makakoo:infect-memory` or JSON key `/instructions[tag=makakoo:infect-memory]`),
-        /// `memoryPaths` (shared-memory paths the pointer lets the agent read),
-        /// and `persistsAfterDisconnect` (paths not erased by `makakoo uninfect --memory-only`).
+        /// `entry` (`block:makakoo:infect-memory` or `/instructions[makakoo:memory-instructions]`),
+        /// `instructionFile` (generated `$MAKAKOO_HOME/bootstrap/memory-instructions.md` path for OpenCode, `null` for Markdown hosts),
+        /// `upToDate` (boolean; `false` if installed pointer differs from active `MAKAKOO_HOME`),
+        /// `memoryPaths` (canonicalized currently-proposed shared-memory directories),
+        /// `installedMemoryPaths` (canonicalized directories currently installed, or `null`),
+        /// `persistsAfterDisconnect` (canonicalized paths not erased by `makakoo uninfect --memory-only`),
+        /// `legacyBlockPresent` (boolean; `true` when an owned CW-4.1 block/entry exists on disk),
+        /// `residualWiring` (array of unmanaged legacy wiring labels),
+        /// and `reason` (explanation string or `null`, e.g. `codex-global-slot-not-loaded`).
+        ///
+        /// On unreadable or malformed ownership state, `--verify --json` always
+        /// emits the JSON error envelope `{"error":{"code":"state-unreadable"|"state-malformed"|"env-error","message":"..."}}`
+        /// on stdout and exits with code 2 (distinct from non-clean exit 1).
         #[arg(long)]
         json: bool,
         /// Extend `--verify` to also audit per-project (`~/.claude.json`
@@ -271,6 +282,12 @@ pub enum Commands {
         deep: bool,
         /// With `--verify --deep`, apply canonical rewrites to every
         /// zombie entry found. Without `--repair`, `--deep` is read-only.
+        ///
+        /// With `--memory-only --host <id>`, run a consent-checking repair-only
+        /// pass: rewrites a block ONLY when an unrevoked ledger row exists for
+        /// the exact `(host, resolved real path, entry)` checked under the file
+        /// lock. Never clears revocation, never installs into an unledgered
+        /// destination, and never creates files.
         #[arg(long)]
         repair: bool,
         /// Preview what would be written without touching any files.
@@ -314,10 +331,10 @@ pub enum Commands {
         /// read-only status and target-resolution inspection.
         ///
         /// Bounded to four hosts and their exact slot targets:
-        /// - `codex`: `$HOME/AGENTS.md` (not `~/.codex/AGENTS.md`)
+        /// - `codex`: `$HOME/AGENTS.md` (unsupported in v1 per Decision D15: `codex-global-slot-not-loaded`, no write; `uninfect` still removes CW-4.1 blocks)
         /// - `claude`: `$HOME/.claude/CLAUDE.md` (or `$CLAUDE_CONFIG_DIR/CLAUDE.md`)
         /// - `gemini`: `$HOME/.gemini/GEMINI.md`
-        /// - `opencode`: JSON `instructions` entry in `OPENCODE_CONFIG` -> `OPENCODE_HOME/opencode.json` -> `$XDG_CONFIG_HOME/opencode/opencode.json` -> `$HOME/.config/opencode/opencode.json`
+        /// - `opencode`: exact absolute path entry `$MAKAKOO_HOME/bootstrap/memory-instructions.md` in `instructions` inside `OPENCODE_CONFIG` -> `OPENCODE_HOME/opencode.json` -> `$XDG_CONFIG_HOME/opencode/opencode.json` -> `$HOME/.config/opencode/opencode.json`
         ///
         /// Any other `--host` value is refused with exit code 2 before any file is touched.
         ///

@@ -258,7 +258,6 @@ pub async fn dispatch(args: InfectArgs) -> Result<i32> {
             || args.mcp
             || args.local
             || args.deep
-            || args.repair
             || args.remove
             || args.dir.is_some()
             || args.detect_installed_only
@@ -267,7 +266,13 @@ pub async fn dispatch(args: InfectArgs) -> Result<i32> {
             || !args.target.is_empty()
         {
             eprintln!(
-                "error: --memory-only cannot be combined with --global/--mcp/--local/--deep/--repair/--target/--remove/--dir/--detect-installed-only/--force-all/--ignore-derivatives."
+                "error: --memory-only cannot be combined with --global/--mcp/--local/--deep/--target/--remove/--dir/--detect-installed-only/--force-all/--ignore-derivatives."
+            );
+            return Ok(2);
+        }
+        if args.repair && args.verify {
+            eprintln!(
+                "error: --memory-only --repair cannot be combined with --verify (verify is strictly read-only)."
             );
             return Ok(2);
         }
@@ -285,15 +290,46 @@ pub async fn dispatch(args: InfectArgs) -> Result<i32> {
                 return Ok(2);
             }
         };
-        let env = memory::safe_fs::PathEnv::from_process_env()?;
-        if args.verify {
-            let report = memory::verify_memory_only(&env, &hosts)?;
-            if args.json {
-                println!("{}", serde_json::to_string(&report)?);
-            } else {
-                print!("{}", report.human_summary());
+        let env = match memory::safe_fs::PathEnv::from_process_env() {
+            Ok(e) => e,
+            Err(err) => {
+                if args.verify && args.json {
+                    let envelope =
+                        memory::VerifyJsonErrorEnvelope::new("env-error", format!("{err:#}"));
+                    println!("{}", serde_json::to_string(&envelope)?);
+                } else {
+                    eprintln!("error: {err:#}");
+                }
+                return Ok(2);
             }
-            return Ok(if report.clean { 0 } else { 1 });
+        };
+        if args.verify {
+            match memory::verify_memory_only(&env, &hosts) {
+                Ok(report) => {
+                    if args.json {
+                        println!("{}", serde_json::to_string(&report)?);
+                    } else {
+                        print!("{}", report.human_summary());
+                    }
+                    return Ok(if report.clean { 0 } else { 1 });
+                }
+                Err(err) => {
+                    if args.json {
+                        let code = memory::state::classify_state_error_code(&err);
+                        let envelope =
+                            memory::VerifyJsonErrorEnvelope::new(code, format!("{err:#}"));
+                        println!("{}", serde_json::to_string(&envelope)?);
+                    } else {
+                        eprintln!("error: {err:#}");
+                    }
+                    return Ok(2);
+                }
+            }
+        }
+        if args.repair {
+            let report = memory::repair_memory_only(&env, &hosts, args.dry_run)?;
+            print!("{}", report.human_summary());
+            return Ok(if report.has_failures() { 1 } else { 0 });
         }
         let report = memory::infect_memory_only(&env, &hosts, args.dry_run)?;
         print!("{}", report.human_summary());
@@ -347,7 +383,17 @@ pub async fn dispatch(args: InfectArgs) -> Result<i32> {
         ..
     } = args;
 
-    let home = dirs::home_dir().ok_or_else(|| anyhow!("no $HOME"))?;
+    let home = match dirs::home_dir() {
+        Some(h) => h,
+        None => {
+            if verify && json {
+                let envelope = memory::VerifyJsonErrorEnvelope::new("env-error", "no $HOME");
+                println!("{}", serde_json::to_string(&envelope)?);
+                return Ok(2);
+            }
+            return Err(anyhow!("no $HOME"));
+        }
+    };
     let mcp_binary = mcp::resolve_mcp_binary();
     let target_filter = if target.is_empty() {
         None
@@ -359,7 +405,18 @@ pub async fn dispatch(args: InfectArgs) -> Result<i32> {
 
     // Fail closed if durable HOME-scoped memory-infect revocation state is corrupt,
     // incomplete, unreadable, or uses an unknown schemaVersion.
-    let revoked_hosts = memory::state::load_revoked_hosts_for_home(&home)?;
+    let revoked_hosts = match memory::state::load_revoked_hosts_for_home(&home) {
+        Ok(r) => r,
+        Err(err) => {
+            if verify && json {
+                let code = memory::state::classify_state_error_code(&err);
+                let envelope = memory::VerifyJsonErrorEnvelope::new(code, format!("{err:#}"));
+                println!("{}", serde_json::to_string(&envelope)?);
+                return Ok(2);
+            }
+            return Err(err);
+        }
+    };
 
     // Runtime-registered custom CLI hosts (config/cli_hosts.json). Loaded
     // once here and threaded into both the bootstrap pass and the MCP pass
@@ -371,7 +428,18 @@ pub async fn dispatch(args: InfectArgs) -> Result<i32> {
         // With --deep, extend into per-project / workspace / worktree scopes.
         // Exits 1 if any drift detected (0 on clean, even after --repair).
         let spec = mcp::McpServerSpec::default_harvey(&makakoo_home, mcp_binary.as_deref());
-        let drifts = mcp::drift::audit_all(&home, &makakoo_home, &spec)?;
+        let drifts = match mcp::drift::audit_all(&home, &makakoo_home, &spec) {
+            Ok(d) => d,
+            Err(err) => {
+                if json {
+                    let code = memory::state::classify_state_error_code(&err);
+                    let envelope = memory::VerifyJsonErrorEnvelope::new(code, format!("{err:#}"));
+                    println!("{}", serde_json::to_string(&envelope)?);
+                    return Ok(2);
+                }
+                return Err(err);
+            }
+        };
         let shallow_dirty = drifts.iter().filter(|d| !d.is_clean()).count();
 
         let mut deep_report = if deep {
@@ -488,12 +556,9 @@ pub async fn dispatch(args: InfectArgs) -> Result<i32> {
     print!("{}", mcp_report.human_summary());
     let mcp_failed = mcp_report.errors() > 0;
 
-    // 2b. GYM error-funnel hook install (sprint-010 Phase E). Runs
-    //     alongside bootstrap + MCP so every CLI that has a hook-
-    //     compatible surface gets the same error-capture plumbing.
-    //     Independent of the target filter — the CLI subset governs
-    //     bootstrap/MCP, whereas hooks always target the 3-CLI set.
-    let hook_report = hooks::install_gym_hooks(&home, dry_run);
+    // 2b. GYM error-funnel hook install (sprint-010 Phase E). When `--target`
+    //     restricts global infect/repair, scope hooks strictly to those targets.
+    let hook_report = hooks::install_gym_hooks_filtered(&home, dry_run, target_filter);
     print!("{}", hook_report.human_summary());
     let hook_failed = hook_report.error_count() > 0;
 
@@ -506,6 +571,14 @@ pub async fn dispatch(args: InfectArgs) -> Result<i32> {
         let mut total_actions = 0usize;
         for d in &drifts {
             let target = d.target.expect("audit always sets target");
+            if let Some(filter) = target_filter {
+                if !filter
+                    .iter()
+                    .any(|t| t.eq_ignore_ascii_case(target.short_name()))
+                {
+                    continue;
+                }
+            }
             let is_revoked = revoked_hosts.contains(&target.short_name().to_ascii_lowercase());
             let memory_repair_needed = !is_revoked && (d.memory_broken || d.memory_wrong_target);
             if memory_repair_needed
@@ -717,52 +790,55 @@ pub async fn run_with_home_and_body_with_hook(
     }
 
     // Extension hosts (VSCode Copilot/Cline/Continue + JetBrains AI).
-    for target in ext_targets_from(home) {
-        if let Some(hook) = before_slot_lock {
-            hook(target.kind.slot_name(), &target.path);
-        }
-        if dry_run {
-            if memory::is_write_revoked(&path_env, target.kind.slot_name(), &target.path)? {
+    // Skip when `--target` restricts global infect/repair to specific CLI hosts.
+    if target_filter.is_none() {
+        for target in ext_targets_from(home) {
+            if let Some(hook) = before_slot_lock {
+                hook(target.kind.slot_name(), &target.path);
+            }
+            if dry_run {
+                if memory::is_write_revoked(&path_env, target.kind.slot_name(), &target.path)? {
+                    continue;
+                }
+                report
+                    .results
+                    .push(ext::write_ext_host(&target, &pointer_body, true));
                 continue;
             }
-            report
-                .results
-                .push(ext::write_ext_host(&target, &pointer_body, true));
-            continue;
-        }
-        if let Ok(canon_dest) = memory::safe_fs::canonicalize_existing_prefix(&target.path) {
-            let _lock = match config_lock::ConfigFileLock::acquire_for_path(
-                &path_env.home,
-                path_env.xdg_state_home(),
-                &canon_dest,
-            ) {
-                Ok(l) => l,
-                Err(e) => {
-                    report.results.push(SlotWriteResult {
-                        slot_name: target.kind.slot_name().into(),
-                        path: target.path,
-                        status: SlotStatus::Error(e.to_string()),
-                        prior_version: None,
-                    });
-                    continue;
+            if let Ok(canon_dest) = memory::safe_fs::canonicalize_existing_prefix(&target.path) {
+                let _lock = match config_lock::ConfigFileLock::acquire_for_path(
+                    &path_env.home,
+                    path_env.xdg_state_home(),
+                    &canon_dest,
+                ) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        report.results.push(SlotWriteResult {
+                            slot_name: target.kind.slot_name().into(),
+                            path: target.path,
+                            status: SlotStatus::Error(e.to_string()),
+                            prior_version: None,
+                        });
+                        continue;
+                    }
+                };
+                match memory::is_write_revoked(&path_env, target.kind.slot_name(), &target.path) {
+                    Ok(true) => continue,
+                    Ok(false) => {}
+                    Err(e) => {
+                        report.results.push(SlotWriteResult {
+                            slot_name: target.kind.slot_name().into(),
+                            path: target.path,
+                            status: SlotStatus::Error(e.to_string()),
+                            prior_version: None,
+                        });
+                        continue;
+                    }
                 }
-            };
-            match memory::is_write_revoked(&path_env, target.kind.slot_name(), &target.path) {
-                Ok(true) => continue,
-                Ok(false) => {}
-                Err(e) => {
-                    report.results.push(SlotWriteResult {
-                        slot_name: target.kind.slot_name().into(),
-                        path: target.path,
-                        status: SlotStatus::Error(e.to_string()),
-                        prior_version: None,
-                    });
-                    continue;
-                }
+                report
+                    .results
+                    .push(ext::write_ext_host(&target, &pointer_body, false));
             }
-            report
-                .results
-                .push(ext::write_ext_host(&target, &pointer_body, false));
         }
     }
 
