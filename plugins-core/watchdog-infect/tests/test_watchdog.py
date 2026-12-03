@@ -281,7 +281,15 @@ def _write_revocations(
     return path
 
 
+def _install_global_bootstrap(makakoo_dir: Path | None = None) -> None:
+    mh = makakoo_dir if makakoo_dir is not None else watchdog.makakoo_home()
+    global_bs = mh / "bootstrap" / "global.md"
+    global_bs.parent.mkdir(parents=True, exist_ok=True)
+    global_bs.write_text("# Global bootstrap\n", encoding="utf-8")
+
+
 def test_revoked_host_memory_drift_is_ignored_without_healing(fake_home, journal_after, monkeypatch):
+    _install_global_bootstrap()
     _write_revocations(fake_home, ["codex"])
     calls = []
 
@@ -307,6 +315,7 @@ def test_revoked_host_memory_drift_is_ignored_without_healing(fake_home, journal
 def test_revoked_host_persists_across_relaunch_while_other_hosts_still_heal(
     fake_home, journal_after, monkeypatch
 ):
+    _install_global_bootstrap()
     _write_revocations(fake_home, ["codex"])
     calls = []
     sequence = [
@@ -405,6 +414,7 @@ def test_watchdog_state_is_home_scoped_and_survives_makakoo_home_change(
     # Switch MAKAKOO_HOME to an unrelated directory; HOME stays unchanged.
     mh2 = tmp_path / "makakoo-other"
     mh2.mkdir()
+    _install_global_bootstrap(mh2)
     monkeypatch.setenv("MAKAKOO_HOME", str(mh2))
     monkeypatch.setenv("HARVEY_HOME", str(mh2))
 
@@ -530,3 +540,22 @@ def test_watchdog_hybrid_install_targets_only_global_hosts_without_clobbering_sc
     assert calls[0] == ("infect", "--memory-only", "--verify", "--json", "--host", "claude")
     assert calls[2] == ("infect", "--global", "--target", "cursor")
     assert "cursor (mcp-stale-command)" in journal_after()
+
+
+def test_memory_only_user_with_all_hosts_revoked_never_triggers_global_infect(
+    fake_home, journal_after, monkeypatch
+):
+    # Pure memory-only user (no bootstrap/global.md) who disconnected their
+    # memory-only host(s): watchdog must stay confined and NEVER fall through
+    # to `infect --global` on never-infected hosts.
+    _write_revocations(fake_home, ["codex"], entries=[])
+    calls = []
+    monkeypatch.setattr(
+        watchdog,
+        "run_makakoo",
+        lambda _mk, *a: calls.append(a) or _cp(_dirty_payload({"claude": ["bootstrap-missing"]}), 1),
+    )
+    code = watchdog.tick("/fake/makakoo")
+    assert code == 0
+    assert calls == [], f"must never invoke global verify/heal without global bootstrap: {calls}"
+    assert journal_after() == ""

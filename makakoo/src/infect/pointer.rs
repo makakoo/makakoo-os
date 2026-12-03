@@ -24,7 +24,19 @@
 //! [`super::writer::render_opencode_entry`]; this module renders only the
 //! body that goes between them.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// Return the canonical shared-memory directories that the memory-only pointer
+/// instructs an agent to read, rooted strictly under `makakoo_home` using
+/// component-wise joins (never mixing separators on Windows).
+pub fn memory_only_read_paths(makakoo_home: &Path) -> Vec<PathBuf> {
+    let brain = makakoo_home.join("data").join("Brain");
+    vec![
+        makakoo_home.join("data").join("auto-memory"),
+        brain.join("journals"),
+        brain.join("pages"),
+    ]
+}
 
 /// Render the pointer body for the markdown slots. Caller wraps it with
 /// the START/END markers via [`super::writer::render_markdown_block`].

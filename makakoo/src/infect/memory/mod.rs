@@ -32,15 +32,17 @@ use serde::Serialize;
 
 use crate::infect::config_lock::ConfigFileLock;
 use crate::infect::pointer::{
-    render_memory_only_pointer_body, render_memory_only_pointer_for_opencode,
+    memory_only_read_paths, render_memory_only_pointer_body,
+    render_memory_only_pointer_for_opencode,
 };
 use crate::infect::slots::SlotFormat;
 
 use safe_fs::{
-    canonicalize_existing_prefix, commit_atomic_rename_verified, commit_unlink_verified,
-    next_sibling_tmp_path, read_regular_file_bytes, read_regular_file_with_identity,
-    resolve_safe_target, safe_unlink_pending_tmp, sha256_hex, stage_atomic_temp_file,
-    validate_pending_tmp_path, FileIdentity, MemoryHost, PathEnv, PreCommitExpectation, SafeTarget,
+    canonicalize_best_effort, canonicalize_existing_prefix, commit_atomic_rename_verified,
+    commit_unlink_verified, next_sibling_tmp_path, read_regular_file_bytes,
+    read_regular_file_with_identity, resolve_safe_target, safe_unlink_pending_tmp, sha256_hex,
+    stage_atomic_temp_file, validate_pending_tmp_path, FileIdentity, MemoryHost, PathEnv,
+    PreCommitExpectation, SafeTarget, VerifySlotFormat,
 };
 use span::{
     detect_markdown_relocation, detect_opencode_relocation, inspect_markdown,
@@ -128,13 +130,17 @@ pub fn revoked_destination_paths(env: &PathEnv, revoked_hosts: &BTreeSet<String>
             }
         }
         // Also cover default dotdir slots in case env overrides differ from global writer paths.
-        let default_rel = match host {
-            MemoryHost::Codex => "AGENTS.md",
-            MemoryHost::Claude => ".claude/CLAUDE.md",
-            MemoryHost::Gemini => ".gemini/GEMINI.md",
-            MemoryHost::OpenCode => ".config/opencode/opencode.json",
+        let default_slot = match host {
+            MemoryHost::Codex => env.home.join("AGENTS.md"),
+            MemoryHost::Claude => env.home.join(".claude").join("CLAUDE.md"),
+            MemoryHost::Gemini => env.home.join(".gemini").join("GEMINI.md"),
+            MemoryHost::OpenCode => env
+                .home
+                .join(".config")
+                .join("opencode")
+                .join("opencode.json"),
         };
-        if let Ok(canon) = canonicalize_existing_prefix(&env.home.join(default_rel)) {
+        if let Ok(canon) = canonicalize_existing_prefix(&default_slot) {
             if !paths.contains(&canon) {
                 paths.push(canon);
             }
@@ -311,6 +317,7 @@ pub enum VerifyStatus {
     NotOwned,
     RevokedBlockPresent,
     Revoked,
+    Refused,
 }
 
 impl VerifyStatus {
@@ -322,6 +329,7 @@ impl VerifyStatus {
             VerifyStatus::NotOwned => "not-owned",
             VerifyStatus::RevokedBlockPresent => "revoked-block-present",
             VerifyStatus::Revoked => "revoked",
+            VerifyStatus::Refused => "refused",
         }
     }
 }
@@ -331,6 +339,17 @@ impl VerifyStatus {
 pub struct MemoryVerifyHostResult {
     pub host: String,
     pub status: VerifyStatus,
+    /// Resolved real path of the host's target slot file (best-effort resolved
+    /// path when the target itself is refused).
+    pub slot_path: String,
+    /// Slot serialization format (`markdown` or `opencode-json`).
+    pub format: VerifySlotFormat,
+    /// Stable owned entry identifier (block ID for Markdown, JSON entry key for OpenCode).
+    pub entry: String,
+    /// Shared memory paths the injected pointer lets the agent read.
+    pub memory_paths: Vec<String>,
+    /// Paths that are NOT erased by `makakoo uninfect --memory-only`.
+    pub persists_after_disconnect: Vec<String>,
     pub path: String,
     pub resolved_real_path: Option<String>,
     pub block_id: String,
@@ -1904,6 +1923,31 @@ pub fn verify_memory_only(env: &PathEnv, hosts: &[MemoryHost]) -> Result<MemoryV
     })
 }
 
+/// Compute the resolved read-scope memory paths the memory-only pointer
+/// exposes to an agent (strictly read-only; never creates files or dirs).
+pub fn resolved_memory_paths(env: &PathEnv) -> Vec<String> {
+    let base = canonicalize_best_effort(&env.makakoo_home);
+    memory_only_read_paths(&base)
+        .into_iter()
+        .map(|p| p.to_string_lossy().to_string())
+        .collect()
+}
+
+/// Compute the paths that persist on disk after `makakoo uninfect --memory-only`
+/// (saved shared-memory directories plus the durable HOME-scoped revocation
+/// state file; strictly read-only).
+pub fn resolved_persists_after_disconnect(env: &PathEnv) -> Vec<String> {
+    let mut paths = resolved_memory_paths(env);
+    let state_file = state::state_file_path(&env.home, env.xdg_state_home());
+    let resolved_state = canonicalize_best_effort(&state_file)
+        .to_string_lossy()
+        .to_string();
+    if !paths.contains(&resolved_state) {
+        paths.push(resolved_state);
+    }
+    paths
+}
+
 /// Public helper for drift audit to inspect a single memory-only host using the
 /// exact same full-block SHA-256 and relocation checks.
 pub fn verify_one_host(
@@ -1913,41 +1957,60 @@ pub fn verify_one_host(
 ) -> MemoryVerifyHostResult {
     let slot_path = host.resolve_slot_path(env);
     let path_str = slot_path.to_string_lossy().to_string();
+    let best_effort_slot_path = canonicalize_best_effort(&slot_path)
+        .to_string_lossy()
+        .to_string();
+    let format = host.verify_format();
     let present = host.is_present(env);
     let revoked = state.is_revoked(host.as_str());
     let block_id = host.block_id().to_string();
+    let memory_paths = resolved_memory_paths(env);
+    let persists_after_disconnect = resolved_persists_after_disconnect(env);
+
+    let build = |status: VerifyStatus,
+                 resolved_slot: String,
+                 resolved_real_path: Option<String>,
+                 residual_wiring: Vec<String>,
+                 reason: Option<String>| MemoryVerifyHostResult {
+        host: host.as_str().to_string(),
+        status,
+        slot_path: resolved_slot,
+        format,
+        entry: block_id.clone(),
+        memory_paths: memory_paths.clone(),
+        persists_after_disconnect: persists_after_disconnect.clone(),
+        path: path_str.clone(),
+        resolved_real_path,
+        block_id: block_id.clone(),
+        present,
+        revoked,
+        residual_wiring,
+        reason,
+    };
 
     let approved_scope = match host.approved_scope(env) {
         Ok(s) => s,
         Err(e) => {
-            return MemoryVerifyHostResult {
-                host: host.as_str().to_string(),
-                status: VerifyStatus::Conflict,
-                path: path_str,
-                resolved_real_path: None,
-                block_id,
-                present,
-                revoked,
-                residual_wiring: detect_residual_wiring(env, host, None),
-                reason: Some(e.to_string()),
-            }
+            return build(
+                VerifyStatus::Refused,
+                best_effort_slot_path,
+                None,
+                detect_residual_wiring(env, host, None),
+                Some(e.to_string()),
+            );
         }
     };
 
     let target = match resolve_safe_target(&slot_path, &approved_scope) {
         Ok(t) => t,
         Err(e) => {
-            return MemoryVerifyHostResult {
-                host: host.as_str().to_string(),
-                status: VerifyStatus::Conflict,
-                path: path_str,
-                resolved_real_path: None,
-                block_id,
-                present,
-                revoked,
-                residual_wiring: detect_residual_wiring(env, host, None),
-                reason: Some(e.to_string()),
-            }
+            return build(
+                VerifyStatus::Refused,
+                best_effort_slot_path,
+                None,
+                detect_residual_wiring(env, host, None),
+                Some(e.to_string()),
+            );
         }
     };
 
@@ -1958,6 +2021,17 @@ pub fn verify_one_host(
 
     // Check pending crash op read-only without modifying disk.
     if let Some(pending) = state.pending_op_for(host.as_str(), &real_path_str) {
+        if let Some(ref tmp) = pending.tmp_path {
+            if let Err(e) = validate_pending_tmp_path(Path::new(tmp), target.real_path()) {
+                return build(
+                    VerifyStatus::Refused,
+                    real_path_str.clone(),
+                    Some(real_path_str),
+                    detect_residual_wiring(env, host, None),
+                    Some(e.to_string()),
+                );
+            }
+        }
         let cur_sha = match &target {
             SafeTarget::Existing { real_path, .. } => read_regular_file_bytes(real_path)
                 .ok()
@@ -1965,68 +2039,56 @@ pub fn verify_one_host(
             SafeTarget::Missing { .. } => None,
         };
         if cur_sha == pending.target_post_write_file_sha256 {
-            if matches!(
-                pending.action,
-                PendingAction::Install | PendingAction::Update
-            ) {
-                if let Some(pe) = pending.pending_entry.clone() {
-                    effective_ledger = Some(pe);
+            match pending.action {
+                PendingAction::Undo => effective_ledger = None,
+                PendingAction::Install | PendingAction::Update => {
+                    if let Some(pe) = pending.pending_entry.clone() {
+                        effective_ledger = Some(pe);
+                    }
                 }
             }
         } else if cur_sha != pending.pre_write_file_sha256 {
-            return MemoryVerifyHostResult {
-                host: host.as_str().to_string(),
-                status: VerifyStatus::Conflict,
-                path: path_str,
-                resolved_real_path: Some(real_path_str),
-                block_id,
-                present,
-                revoked,
-                residual_wiring: detect_residual_wiring(env, host, None),
-                reason: Some("interrupted write diverged on disk".into()),
-            };
+            return build(
+                VerifyStatus::Conflict,
+                real_path_str.clone(),
+                Some(real_path_str),
+                detect_residual_wiring(env, host, None),
+                Some("interrupted write diverged on disk".into()),
+            );
         }
     }
 
     let raw = match &target {
         SafeTarget::Missing { .. } => {
             let residual = detect_residual_wiring(env, host, None);
-            return MemoryVerifyHostResult {
-                host: host.as_str().to_string(),
-                status: if revoked {
+            return build(
+                if revoked {
                     VerifyStatus::Revoked
                 } else {
                     VerifyStatus::Missing
                 },
-                path: path_str,
-                resolved_real_path: Some(real_path_str),
-                block_id,
-                present,
-                revoked,
-                residual_wiring: residual,
-                reason: if revoked {
+                real_path_str.clone(),
+                Some(real_path_str),
+                residual,
+                if revoked {
                     Some("host memory is revoked".into())
                 } else if !present {
                     Some("host is absent".into())
                 } else {
                     Some("slot file does not exist".into())
                 },
-            };
+            );
         }
         SafeTarget::Existing { real_path, .. } => match read_utf8_regular(real_path) {
             Ok(s) => s,
             Err(e) => {
-                return MemoryVerifyHostResult {
-                    host: host.as_str().to_string(),
-                    status: VerifyStatus::Conflict,
-                    path: path_str,
-                    resolved_real_path: Some(real_path_str),
-                    block_id,
-                    present,
-                    revoked,
-                    residual_wiring: detect_residual_wiring(env, host, None),
-                    reason: Some(e.to_string()),
-                }
+                return build(
+                    VerifyStatus::Refused,
+                    real_path_str.clone(),
+                    Some(real_path_str),
+                    detect_residual_wiring(env, host, None),
+                    Some(e.to_string()),
+                );
             }
         },
     };
@@ -2042,17 +2104,13 @@ pub fn verify_one_host(
                 i.legacy_span.is_some(),
             ),
             Err(e) => {
-                return MemoryVerifyHostResult {
-                    host: host.as_str().to_string(),
-                    status: VerifyStatus::Conflict,
-                    path: path_str,
-                    resolved_real_path: Some(real_path_str),
-                    block_id,
-                    present,
-                    revoked,
+                return build(
+                    VerifyStatus::Refused,
+                    real_path_str.clone(),
+                    Some(real_path_str),
                     residual_wiring,
-                    reason: Some(e.to_string()),
-                }
+                    Some(e.to_string()),
+                );
             }
         },
         SlotFormat::OpencodeJson => match inspect_opencode_json(&raw) {
@@ -2066,50 +2124,46 @@ pub fn verify_one_host(
                 (slice, None, Some(i), has_legacy)
             }
             Err(e) => {
-                return MemoryVerifyHostResult {
-                    host: host.as_str().to_string(),
-                    status: VerifyStatus::Conflict,
-                    path: path_str,
-                    resolved_real_path: Some(real_path_str),
-                    block_id,
-                    present,
-                    revoked,
+                return build(
+                    VerifyStatus::Refused,
+                    real_path_str.clone(),
+                    Some(real_path_str),
                     residual_wiring,
-                    reason: Some(e.to_string()),
-                }
+                    Some(e.to_string()),
+                );
             }
         },
-        SlotFormat::KimiYaml => (None, None, None, false),
+        SlotFormat::KimiYaml => {
+            return build(
+                VerifyStatus::Refused,
+                real_path_str.clone(),
+                Some(real_path_str),
+                residual_wiring,
+                Some("unsupported format".into()),
+            );
+        }
     };
 
     if let Some(le) = effective_ledger.as_ref() {
         // Triage #7: A revoked host whose owned block still remains on disk MUST
         // be reported as `revoked-block-present` (never `configured` / `clean`).
         if revoked && found_memory_slice.is_some() {
-            return MemoryVerifyHostResult {
-                host: host.as_str().to_string(),
-                status: VerifyStatus::RevokedBlockPresent,
-                path: path_str,
-                resolved_real_path: Some(real_path_str),
-                block_id,
-                present,
-                revoked,
+            return build(
+                VerifyStatus::RevokedBlockPresent,
+                real_path_str.clone(),
+                Some(real_path_str),
                 residual_wiring,
-                reason: Some("host is revoked but owned memory block still remains on disk".into()),
-            };
+                Some("host is revoked but owned memory block still remains on disk".into()),
+            );
         }
         if le.state == LedgerEntryState::Conflict {
-            return MemoryVerifyHostResult {
-                host: host.as_str().to_string(),
-                status: VerifyStatus::Conflict,
-                path: path_str,
-                resolved_real_path: Some(real_path_str),
-                block_id,
-                present,
-                revoked,
+            return build(
+                VerifyStatus::Conflict,
+                real_path_str.clone(),
+                Some(real_path_str),
                 residual_wiring,
-                reason: Some("ledger entry is marked conflict".into()),
-            };
+                Some("ledger entry is marked conflict".into()),
+            );
         }
         match found_memory_slice {
             Some(slice) if sha256_hex(slice.as_bytes()) == le.entry_sha256 => {
@@ -2124,111 +2178,83 @@ pub fn verify_one_host(
                     SlotFormat::KimiYaml => None,
                 };
                 if let Some(reason) = relocated {
-                    return MemoryVerifyHostResult {
-                        host: host.as_str().to_string(),
-                        status: VerifyStatus::Conflict,
-                        path: path_str,
-                        resolved_real_path: Some(real_path_str),
-                        block_id,
-                        present,
-                        revoked,
+                    return build(
+                        VerifyStatus::Conflict,
+                        real_path_str.clone(),
+                        Some(real_path_str),
                         residual_wiring,
-                        reason: Some(reason),
-                    };
+                        Some(reason),
+                    );
                 }
-                MemoryVerifyHostResult {
-                    host: host.as_str().to_string(),
-                    status: VerifyStatus::Configured,
-                    path: path_str,
-                    resolved_real_path: Some(real_path_str),
-                    block_id,
-                    present,
-                    revoked,
+                build(
+                    VerifyStatus::Configured,
+                    real_path_str.clone(),
+                    Some(real_path_str),
                     residual_wiring,
-                    reason: None,
-                }
+                    None,
+                )
             }
-            Some(_) => MemoryVerifyHostResult {
-                host: host.as_str().to_string(),
-                status: VerifyStatus::Conflict,
-                path: path_str,
-                resolved_real_path: Some(real_path_str),
-                block_id,
-                present,
-                revoked,
+            Some(_) => build(
+                VerifyStatus::Conflict,
+                real_path_str.clone(),
+                Some(real_path_str),
                 residual_wiring,
-                reason: Some("owned memory block was modified by user".into()),
-            },
+                Some("owned memory block was modified by user".into()),
+            ),
             None => {
                 // Check if OpenCode entry bytes were relocated outside `instructions`.
                 if let Some(ref insp) = oc_insp {
                     if let Some(reason) = detect_opencode_relocation(&raw, insp, le) {
-                        return MemoryVerifyHostResult {
-                            host: host.as_str().to_string(),
-                            status: VerifyStatus::Conflict,
-                            path: path_str,
-                            resolved_real_path: Some(real_path_str),
-                            block_id,
-                            present,
-                            revoked,
+                        return build(
+                            VerifyStatus::Conflict,
+                            real_path_str.clone(),
+                            Some(real_path_str),
                             residual_wiring,
-                            reason: Some(reason),
-                        };
+                            Some(reason),
+                        );
                     }
                 }
-                MemoryVerifyHostResult {
-                    host: host.as_str().to_string(),
-                    status: if revoked {
+                build(
+                    if revoked {
                         VerifyStatus::Revoked
                     } else {
                         VerifyStatus::Missing
                     },
-                    path: path_str,
-                    resolved_real_path: Some(real_path_str),
-                    block_id,
-                    present,
-                    revoked,
+                    real_path_str.clone(),
+                    Some(real_path_str),
                     residual_wiring,
-                    reason: Some(if revoked {
+                    Some(if revoked {
                         "host memory is revoked".into()
                     } else {
                         "owned memory block is absent from file".into()
                     }),
-                }
+                )
             }
         }
     } else if found_memory_slice.is_some() || has_legacy {
-        MemoryVerifyHostResult {
-            host: host.as_str().to_string(),
-            status: VerifyStatus::NotOwned,
-            path: path_str,
-            resolved_real_path: Some(real_path_str),
-            block_id,
-            present,
-            revoked,
+        build(
+            VerifyStatus::NotOwned,
+            real_path_str.clone(),
+            Some(real_path_str),
             residual_wiring,
-            reason: Some("memory/bootstrap block exists without ownership ledger entry".into()),
-        }
+            Some("memory/bootstrap block exists without ownership ledger entry".into()),
+        )
     } else {
-        MemoryVerifyHostResult {
-            host: host.as_str().to_string(),
-            status: if revoked {
+        build(
+            if revoked {
                 VerifyStatus::Revoked
             } else {
                 VerifyStatus::Missing
             },
-            path: path_str,
-            resolved_real_path: Some(real_path_str),
-            block_id,
-            present,
-            revoked,
+            real_path_str.clone(),
+            Some(real_path_str),
             residual_wiring,
-            reason: if revoked {
+            if revoked {
                 Some("host memory is revoked".into())
             } else {
                 None
             },
-        }
+        )
     }
 }
 
@@ -2856,5 +2882,153 @@ mod tests {
             .residual_wiring
             .contains(&"legacy-bootstrap-present".to_string()));
         assert_eq!(fs::read_to_string(&gemini_md).unwrap(), legacy);
+    }
+
+    #[test]
+    fn parse_hosts_bounds_strictly_to_four_supported_hosts() {
+        let ok = parse_hosts(&[
+            "codex".into(),
+            "claude".into(),
+            "gemini".into(),
+            "opencode".into(),
+            "codex".into(),
+        ])
+        .unwrap();
+        assert_eq!(
+            ok,
+            vec![
+                MemoryHost::Codex,
+                MemoryHost::Claude,
+                MemoryHost::Gemini,
+                MemoryHost::OpenCode,
+            ]
+        );
+        assert!(parse_hosts(&[]).is_err());
+        for rejected in [
+            "cursor",
+            "copilot",
+            "vibe",
+            "qwen",
+            "pi",
+            "kimi",
+            "opencode2",
+            "claude-code",
+            "all",
+            "",
+        ] {
+            let err = parse_hosts(&[rejected.into()]).unwrap_err();
+            assert!(
+                err.to_string().contains("unsupported --host"),
+                "expected clear rejection for '{rejected}', got: {err}"
+            );
+            // Mixed valid + invalid must fail before returning any host.
+            assert!(parse_hosts(&["codex".into(), rejected.into()]).is_err());
+        }
+    }
+
+    #[test]
+    fn verify_json_emits_stable_schema_cross_platform_for_all_four_hosts() {
+        let (_tmp, env) = make_isolated_env();
+        fs::create_dir_all(env.home.join(".codex")).unwrap();
+        fs::create_dir_all(env.home.join(".claude")).unwrap();
+        fs::create_dir_all(env.home.join(".gemini")).unwrap();
+        fs::create_dir_all(env.home.join(".config").join("opencode")).unwrap();
+
+        // Infect all 4 hosts via isolated PathEnv (works on both Unix and Windows).
+        let inf = infect_memory_only(&env, MemoryHost::ALL, false).unwrap();
+        assert!(!inf.has_failures());
+
+        let report = verify_memory_only(&env, MemoryHost::ALL).unwrap();
+        assert!(report.clean);
+        let json: serde_json::Value = serde_json::to_value(&report).unwrap();
+        assert_eq!(json["schemaVersion"], 1);
+        assert_eq!(json["mode"], "memory-only");
+        assert_eq!(json["clean"], true);
+        let hosts = json["hosts"].as_array().unwrap();
+        assert_eq!(hosts.len(), 4);
+
+        let expected_mem = resolved_memory_paths(&env);
+        let expected_persist = resolved_persists_after_disconnect(&env);
+        assert_eq!(expected_mem.len(), 3);
+        assert_eq!(expected_persist.len(), 4);
+        for p in &expected_mem {
+            assert!(expected_persist.contains(p));
+        }
+
+        let specs = [
+            (
+                "codex",
+                env.home.join("AGENTS.md"),
+                "markdown",
+                "block:makakoo:infect-memory",
+            ),
+            (
+                "claude",
+                env.home.join(".claude").join("CLAUDE.md"),
+                "markdown",
+                "block:makakoo:infect-memory",
+            ),
+            (
+                "gemini",
+                env.home.join(".gemini").join("GEMINI.md"),
+                "markdown",
+                "block:makakoo:infect-memory",
+            ),
+            (
+                "opencode",
+                env.home
+                    .join(".config")
+                    .join("opencode")
+                    .join("opencode.json"),
+                "opencode-json",
+                "/instructions[tag=makakoo:infect-memory]",
+            ),
+        ];
+
+        for (item, (id, expected_path, expected_fmt, expected_entry)) in
+            hosts.iter().zip(specs.iter())
+        {
+            assert_eq!(item["host"], *id);
+            assert_eq!(item["status"], "configured");
+            assert_eq!(
+                item["slotPath"],
+                canonicalize_best_effort(expected_path)
+                    .to_string_lossy()
+                    .as_ref()
+            );
+            assert_eq!(item["format"], *expected_fmt);
+            assert_eq!(item["entry"], *expected_entry);
+            assert_eq!(
+                item["memoryPaths"],
+                serde_json::Value::from(expected_mem.clone())
+            );
+            assert_eq!(
+                item["persistsAfterDisconnect"],
+                serde_json::Value::from(expected_persist.clone())
+            );
+            #[cfg(windows)]
+            {
+                assert!(!item["slotPath"].as_str().unwrap().contains('/'));
+                for p in item["memoryPaths"].as_array().unwrap() {
+                    assert!(!p.as_str().unwrap().contains('/'));
+                }
+                for p in item["persistsAfterDisconnect"].as_array().unwrap() {
+                    assert!(!p.as_str().unwrap().contains('/'));
+                }
+            }
+        }
+
+        // Malformed OpenCode JSON reports `refused` (not `conflict`).
+        fs::write(
+            env.home
+                .join(".config")
+                .join("opencode")
+                .join("opencode.json"),
+            "{ broken json",
+        )
+        .unwrap();
+        let bad = verify_memory_only(&env, &[MemoryHost::OpenCode]).unwrap();
+        assert!(!bad.clean);
+        assert_eq!(bad.hosts[0].status, VerifyStatus::Refused);
     }
 }

@@ -442,23 +442,25 @@ def tick(makakoo: str) -> int:
     scoped_had_drift = False
     scoped_still_dirty = False
     scoped_notes: list[str] = []
-    if scoped_hosts:
-        try:
-            scoped_had_drift, scoped_still_dirty, scoped_notes = _heal_authorized_memory_only_hosts(
-                makakoo, scoped_hosts, revoked_hosts
-            )
-        except (RuntimeError, ValueError, json.JSONDecodeError) as exc:
-            stamp = datetime.now().strftime("%H:%M:%S")
-            append_journal(
-                f"- [[Makakoo Watchdog]] memory-only audit failed at {stamp}: {exc}"
-            )
-            print(f"watchdog-infect: {exc}", file=sys.stderr)
-            return 2
+    if scoped_hosts or revoked_hosts:
+        if scoped_hosts:
+            try:
+                scoped_had_drift, scoped_still_dirty, scoped_notes = _heal_authorized_memory_only_hosts(
+                    makakoo, scoped_hosts, revoked_hosts
+                )
+            except (RuntimeError, ValueError, json.JSONDecodeError) as exc:
+                stamp = datetime.now().strftime("%H:%M:%S")
+                append_journal(
+                    f"- [[Makakoo Watchdog]] memory-only audit failed at {stamp}: {exc}"
+                )
+                print(f"watchdog-infect: {exc}", file=sys.stderr)
+                return 2
 
-        # If this user has authorized memory-only hosts and has NEVER installed
-        # the global bootstrap (`$MAKAKOO_HOME/bootstrap/global.md` absent),
-        # stay strictly confined to scoped memory-only repair; never invoke
-        # global audit/heal that would inject legacy bootstrap/MCP/hooks.
+        # If this user has memory-only state (authorized hosts or revocations)
+        # and has NEVER installed the global bootstrap (`$MAKAKOO_HOME/bootstrap/global.md`
+        # absent), stay strictly confined to scoped memory-only repair; never invoke
+        # global audit/heal that would inject legacy bootstrap/MCP/hooks into
+        # never-infected hosts.
         if not (makakoo_home() / "bootstrap" / "global.md").is_file():
             if scoped_had_drift:
                 now = datetime.now().strftime("%H:%M:%S")
