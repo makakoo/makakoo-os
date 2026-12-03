@@ -179,7 +179,8 @@ pub fn audit(
                     VerifyStatus::Conflict
                     | VerifyStatus::NotOwned
                     | VerifyStatus::RevokedBlockPresent
-                    | VerifyStatus::Revoked => r.memory_only_conflict = true,
+                    | VerifyStatus::Revoked
+                    | VerifyStatus::Refused => r.memory_only_conflict = true,
                 }
                 return Ok(r);
             }

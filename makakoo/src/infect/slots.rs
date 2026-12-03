@@ -67,14 +67,32 @@ pub const MEMORY_JSON_TAG_FINGERPRINT: &str = "[makakoo:infect-memory";
 /// Ledger entry key for OpenCode JSON memory-only slots.
 pub const MEMORY_OPENCODE_BLOCK_ID: &str = "/instructions[tag=makakoo:infect-memory]";
 
-/// Expand a leading `~/` against an explicit `home` directory without
-/// reading process-global environment variables.
+/// Expand a leading `~/` (and `~\` on Windows) against an explicit `home`
+/// directory without reading process-global environment variables.
 pub fn expand_tilde_against(path: &std::path::Path, home: &std::path::Path) -> PathBuf {
+    expand_tilde_against_mode(path, home, cfg!(windows))
+}
+
+/// Core tilde expander parameterized by `windows_separators` so Windows `~\`
+/// and mixed-separator normalization can be unit-tested on every host OS.
+pub(crate) fn expand_tilde_against_mode(
+    path: &std::path::Path,
+    home: &std::path::Path,
+    windows_separators: bool,
+) -> PathBuf {
     if let Some(s) = path.to_str() {
         if s == "~" {
             return home.to_path_buf();
         }
-        if let Some(rest) = s.strip_prefix("~/") {
+        if windows_separators {
+            if let Some(rest) = s.strip_prefix("~/").or_else(|| s.strip_prefix("~\\")) {
+                let mut out = home.to_path_buf();
+                for part in rest.split(['/', '\\']).filter(|p| !p.is_empty()) {
+                    out.push(part);
+                }
+                return out;
+            }
+        } else if let Some(rest) = s.strip_prefix("~/") {
             return home.join(rest);
         }
     }
@@ -314,6 +332,52 @@ mod tests {
         assert_eq!(
             resolve_opencode_config_path(&home, None, None, None),
             default_cfg
+        );
+    }
+
+    #[test]
+    fn windows_tilde_expansion_handles_backslash_and_avoids_mixed_separators() {
+        use std::path::Path;
+        let home = if cfg!(windows) {
+            PathBuf::from(r"C:\Users\alice")
+        } else {
+            PathBuf::from("/Users/alice")
+        };
+
+        // Windows-style mode normalizes both `~/` and `~\` into component-joined paths.
+        assert_eq!(expand_tilde_against_mode(Path::new("~"), &home, true), home);
+        assert_eq!(
+            expand_tilde_against_mode(Path::new(r"~\.claude-work"), &home, true),
+            home.join(".claude-work")
+        );
+        assert_eq!(
+            expand_tilde_against_mode(Path::new("~/custom/opencode.json"), &home, true),
+            home.join("custom").join("opencode.json")
+        );
+        assert_eq!(
+            expand_tilde_against_mode(Path::new(r"~\custom\opencode.json"), &home, true),
+            home.join("custom").join("opencode.json")
+        );
+
+        // On Windows, verify no `/` separator sneaks into tilde-expanded paths.
+        #[cfg(windows)]
+        {
+            let expanded = expand_tilde_against(Path::new("~/custom/opencode.json"), &home);
+            assert!(
+                !expanded.to_string_lossy().contains('/'),
+                "Windows path must not mix forward slashes: {}",
+                expanded.display()
+            );
+        }
+
+        // Unix mode expands `~/` and leaves `~\...` untouched as a literal name.
+        assert_eq!(
+            expand_tilde_against_mode(Path::new("~/custom/opencode.json"), &home, false),
+            home.join("custom/opencode.json")
+        );
+        assert_eq!(
+            expand_tilde_against_mode(Path::new(r"~\literal"), &home, false),
+            PathBuf::from(r"~\literal")
         );
     }
 }

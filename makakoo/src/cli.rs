@@ -248,8 +248,19 @@ pub enum Commands {
         /// Exit code = 1 if any drift detected (CI-friendly).
         #[arg(long)]
         verify: bool,
-        /// Emit drift report as structured JSON on stdout (for watchdogs).
+        /// Emit drift or verification report as structured JSON on stdout.
         /// Only meaningful with `--verify`; an error otherwise.
+        ///
+        /// With `--memory-only --verify --host <id>... --json` (strictly
+        /// read-only), emits `{schemaVersion, mode, clean, hosts: [...]}` with
+        /// one object per requested host containing stable keys:
+        /// `host` (`codex|claude|gemini|opencode`),
+        /// `status` (`configured|missing|conflict|not-owned|revoked|revoked-block-present|refused`),
+        /// `slotPath` (resolved real path of the host's slot file),
+        /// `format` (`markdown|opencode-json`),
+        /// `entry` (block ID `block:makakoo:infect-memory` or JSON key `/instructions[tag=makakoo:infect-memory]`),
+        /// `memoryPaths` (shared-memory paths the pointer lets the agent read),
+        /// and `persistsAfterDisconnect` (paths not erased by `makakoo uninfect --memory-only`).
         #[arg(long)]
         json: bool,
         /// Extend `--verify` to also audit per-project (`~/.claude.json`
@@ -299,7 +310,16 @@ pub enum Commands {
         /// Confined memory-only mode: write ONLY the shared-memory pointer
         /// block (no persona, GYM hooks, skill/memory symlinks, extension
         /// hosts, MCP registrations, or orphan cleanup). Requires `--host`.
-        /// Combine with `--verify` for a strictly read-only status check.
+        /// Combine with `--verify` (and optionally `--json`) for a strictly
+        /// read-only status and target-resolution inspection.
+        ///
+        /// Bounded to four hosts and their exact slot targets:
+        /// - `codex`: `$HOME/AGENTS.md` (not `~/.codex/AGENTS.md`)
+        /// - `claude`: `$HOME/.claude/CLAUDE.md` (or `$CLAUDE_CONFIG_DIR/CLAUDE.md`)
+        /// - `gemini`: `$HOME/.gemini/GEMINI.md`
+        /// - `opencode`: JSON `instructions` entry in `OPENCODE_CONFIG` -> `OPENCODE_HOME/opencode.json` -> `$XDG_CONFIG_HOME/opencode/opencode.json` -> `$HOME/.config/opencode/opencode.json`
+        ///
+        /// Any other `--host` value is refused with exit code 2 before any file is touched.
         ///
         /// Consent state lives in `${XDG_STATE_HOME:-$HOME/.local/state}/makakoo/memory-infect.json`
         /// (mode 0600, independent of `MAKAKOO_HOME`). Per-file writes coordinate
@@ -309,8 +329,9 @@ pub enum Commands {
         /// unverifiable locks; never steals on Windows).
         #[arg(long)]
         memory_only: bool,
-        /// Repeatable host ID for `--memory-only` (supported: codex, claude,
-        /// gemini, opencode). Absent hosts and unnamed hosts are never touched.
+        /// Repeatable host ID for `--memory-only` (bounded strictly to: codex,
+        /// claude, gemini, opencode; all other IDs exit 2 before touching files).
+        /// Absent hosts and unnamed hosts are never touched.
         #[arg(long = "host", value_name = "ID", value_delimiter = ',')]
         host: Vec<String>,
     },
