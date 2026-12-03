@@ -58,14 +58,25 @@ pub const MEMORY_BLOCK_END: &str = "<!-- makakoo:infect-memory END -->";
 /// Ledger block identifier for markdown memory-only slots.
 pub const MEMORY_MARKDOWN_BLOCK_ID: &str = "block:makakoo:infect-memory";
 
-/// Tag prefix for OpenCode `/instructions` entries written by `--memory-only`.
+/// Tag prefix for legacy CW-4.1 OpenCode `/instructions` prose entries.
 pub const MEMORY_JSON_TAG_PREFIX: &str = "[makakoo:infect-memory v1]";
 
-/// Fingerprint prefix used to locate memory-only OpenCode entries.
+/// Fingerprint prefix used to locate legacy CW-4.1 memory-only OpenCode entries.
 pub const MEMORY_JSON_TAG_FINGERPRINT: &str = "[makakoo:infect-memory";
 
-/// Ledger entry key for OpenCode JSON memory-only slots.
-pub const MEMORY_OPENCODE_BLOCK_ID: &str = "/instructions[tag=makakoo:infect-memory]";
+/// Legacy CW-4.1 ledger entry key for OpenCode JSON memory-only slots (migrated on re-infect).
+pub const MEMORY_OPENCODE_LEGACY_BLOCK_ID: &str = "/instructions[tag=makakoo:infect-memory]";
+
+/// Ledger entry key for OpenCode JSON memory-only slots referencing
+/// `$MAKAKOO_HOME/bootstrap/memory-instructions.md` by exact absolute path.
+pub const MEMORY_OPENCODE_BLOCK_ID: &str = "/instructions[makakoo:memory-instructions]";
+
+/// Ledger entry key for the owned generated OpenCode instruction file at
+/// `$MAKAKOO_HOME/bootstrap/memory-instructions.md`.
+pub const MEMORY_INSTRUCTIONS_FILE_BLOCK_ID: &str = "file:makakoo:memory-instructions";
+
+/// Reason code emitted for Codex under Decision D15 (Codex memory is out of v1).
+pub const CODEX_UNSUPPORTED_REASON: &str = "codex-global-slot-not-loaded";
 
 /// Expand a leading `~/` (and `~\` on Windows) against an explicit `home`
 /// directory without reading process-global environment variables.

@@ -1,20 +1,24 @@
 #!/usr/bin/env python3
 """Watchdog that catches + heals `makakoo infect` drift on a SANCHO tick.
 
-Runs `makakoo infect --verify --json` every 6h.
+Runs read-only audits every 6h:
 - For authorized memory-only hosts (present in the HOME-scoped ownership ledger
   and not revoked), verifies via `makakoo infect --memory-only --verify --json`
-  (full-block SHA-256 check) and heals missing blocks strictly via scoped repair
-  (`makakoo infect --memory-only --host <id>`), never via `infect --global`.
+  (full-block SHA-256 check) and heals drift strictly via the consent-checking
+  repair-only command (`makakoo infect --memory-only --repair --host <id>`),
+  never via `infect --memory-only --host <id>` and never via `infect --global`.
 - Revoked hosts are never healed.
-- With no revocation or memory-only state, non-revoked hosts keep global healing
-  via `makakoo infect --global`.
+- Global repair never infers consent from `bootstrap/global.md` and never runs
+  while a memory-only `pendingOp` is unresolved. It only refreshes non-revoked,
+  non-memory-only hosts that still have an existing global-infect block on disk
+  that drifted (never adding absent hosts without a global block), always using
+  explicit `--target <hosts>`.
 - Incomplete, mistyped, unknown-version, symlinked, or unreadable state fails
   closed (exit 2) without invoking `makakoo`.
 
 Exit codes:
   0 — clean, or drift detected and successfully healed
-  1 — drift detected but post-heal verify *still* dirty (real conflict)
+  1 — drift detected but post-heal verify *still* dirty (conflict or unresolved pendingOp)
   2 — `makakoo` binary not on PATH, state invalid, or JSON output unparseable
 """
 
@@ -36,6 +40,7 @@ FALLBACK_BINARY = Path.home() / ".cargo" / "bin" / "makakoo"
 MEMORY_STATE_SCHEMA_VERSION = 1
 MEMORY_DRIFT_ISSUES = frozenset({
     "bootstrap-missing",
+    "bootstrap-stale",
     "memory-symlink-broken",
     "memory-symlink-wrong-target",
 })
@@ -270,26 +275,25 @@ def filter_revoked_memory_drift(
     revoked_hosts: set[str],
     scoped_hosts: set[str] | None = None,
 ) -> dict:
-    """Strip memory/bootstrap drift issues for revoked hosts and memory-only
-    issues handled by scoped repair, then recompute cleanliness.
+    """Filter global verify output to actionable drift on hosts that still have
+    an existing global-infect block (Triage #3, Codex P1-3).
+
+    - Revoked hosts are excluded (never touched by global repair).
+    - Authorized memory-only hosts are excluded (handled strictly by scoped
+      `infect --memory-only --repair --host <id>`).
+    - Hosts reporting `bootstrap-missing` have no existing global-infect block
+      on disk and are excluded (global repair refreshes drifted existing blocks;
+      it never adds an absent or never-infected host).
     """
     scoped = scoped_hosts or set()
-    if not revoked_hosts and not scoped:
-        return data
 
     filtered_targets: list[dict] = []
     for target in data.get("targets", []):
         name = str(target.get("name", ""))
         name_lc = name.lower()
         issues = list(target.get("issues", []))
-        if name_lc in revoked_hosts:
-            issues = [
-                iss
-                for iss in issues
-                if iss not in MEMORY_DRIFT_ISSUES and iss not in MEMORY_ONLY_DRIFT_ISSUES
-            ]
-        elif name_lc in scoped:
-            issues = [iss for iss in issues if iss not in MEMORY_ONLY_DRIFT_ISSUES]
+        if name_lc in revoked_hosts or name_lc in scoped or "bootstrap-missing" in issues:
+            issues = []
         filtered_targets.append({
             **target,
             "issues": issues,
@@ -359,10 +363,11 @@ def _heal_authorized_memory_only_hosts(
     hosts: list[str],
     revoked_hosts: set[str],
 ) -> tuple[bool, bool, list[str]]:
-    """Audit and heal authorized memory-only hosts strictly via scoped repair.
+    """Audit and heal authorized memory-only hosts strictly via the
+    consent-checking repair-only operation (`--memory-only --repair --host <id>`).
 
-    Returns `(had_drift, still_dirty, journal_notes)`. Raises ValueError on
-    unparseable output or unexpected exit codes from `--memory-only --verify`.
+    Returns `(had_drift, still_dirty, journal_notes)`. Raises RuntimeError /
+    ValueError on unparseable output or unexpected exit codes from verify.
     """
     if not hosts:
         return False, False, []
@@ -381,26 +386,31 @@ def _heal_authorized_memory_only_hosts(
     if report.get("clean"):
         return False, False, []
 
-    missing_to_heal: list[str] = []
+    to_repair: list[str] = []
     unhealable: list[str] = []
     for item in report.get("hosts", []):
         h = str(item.get("host", "")).lower()
         status = str(item.get("status", ""))
-        if h in revoked_hosts or item.get("revoked"):
+        if h in revoked_hosts or status in ("revoked", "revoked-block-present"):
             # Revoked hosts are NEVER healed.
             if status == "revoked-block-present":
                 unhealable.append(f"{h} ({status})")
             continue
-        if status == "missing":
-            missing_to_heal.append(h)
+        if status == "unsupported":
+            # Unsupported hosts (e.g. Codex under D15) are never repaired.
+            continue
+        if status == "missing" or (status == "configured" and item.get("upToDate") is False):
+            to_repair.append(h)
         elif status != "configured":
             unhealable.append(f"{h} ({status})")
 
     notes: list[str] = []
-    if missing_to_heal:
-        for h in missing_to_heal:
-            heal = run_makakoo(makakoo, "infect", "--memory-only", "--host", h)
-            notes.append(f"scoped repair `makakoo infect --memory-only --host {h}` exit {heal.returncode}")
+    if to_repair:
+        for h in to_repair:
+            heal = run_makakoo(makakoo, "infect", "--memory-only", "--repair", "--host", h)
+            notes.append(
+                f"scoped repair `makakoo infect --memory-only --repair --host {h}` exit {heal.returncode}"
+            )
         # Re-verify after scoped repair using full-block hash check.
         post = run_makakoo(makakoo, "infect", "--memory-only", "--verify", "--json", *host_args)
         if post.returncode not in (0, 1):
@@ -409,7 +419,15 @@ def _heal_authorized_memory_only_hosts(
             post_report = parse_memory_verify_json(post.stdout)
         except (ValueError, json.JSONDecodeError):
             return True, True, notes
-        still_dirty = not bool(post_report.get("clean")) or bool(unhealable)
+        post_dirty_supported = any(
+            str(item.get("status", "")) != "unsupported"
+            and (
+                str(item.get("status", "")) != "configured"
+                or item.get("upToDate") is False
+            )
+            for item in post_report.get("hosts", [])
+        )
+        still_dirty = post_dirty_supported or bool(unhealable)
         if unhealable:
             notes.append(f"unhealable memory-only conflicts: {', '.join(unhealable)}")
         return True, still_dirty, notes
@@ -437,44 +455,53 @@ def tick(makakoo: str) -> int:
 
     revoked_hosts = {str(host).lower() for host in state["revocations"].keys()}
     scoped_hosts = authorized_memory_only_hosts(state)
+    pending_ops = list(state["pendingOps"])
 
-    # Step 1: Authorized memory-only hosts use full-block hash verify and scoped repair only.
+    # Step 1: Authorized memory-only hosts use full-block hash verify and
+    # consent-checking repair-only (`--memory-only --repair --host <id>`).
     scoped_had_drift = False
     scoped_still_dirty = False
     scoped_notes: list[str] = []
-    if scoped_hosts or revoked_hosts:
-        if scoped_hosts:
-            try:
-                scoped_had_drift, scoped_still_dirty, scoped_notes = _heal_authorized_memory_only_hosts(
-                    makakoo, scoped_hosts, revoked_hosts
-                )
-            except (RuntimeError, ValueError, json.JSONDecodeError) as exc:
-                stamp = datetime.now().strftime("%H:%M:%S")
-                append_journal(
-                    f"- [[Makakoo Watchdog]] memory-only audit failed at {stamp}: {exc}"
-                )
-                print(f"watchdog-infect: {exc}", file=sys.stderr)
-                return 2
+    if scoped_hosts:
+        try:
+            scoped_had_drift, scoped_still_dirty, scoped_notes = _heal_authorized_memory_only_hosts(
+                makakoo, scoped_hosts, revoked_hosts
+            )
+        except (RuntimeError, ValueError, json.JSONDecodeError) as exc:
+            stamp = datetime.now().strftime("%H:%M:%S")
+            append_journal(
+                f"- [[Makakoo Watchdog]] memory-only audit failed at {stamp}: {exc}"
+            )
+            print(f"watchdog-infect: {exc}", file=sys.stderr)
+            return 2
 
-        # If this user has memory-only state (authorized hosts or revocations)
-        # and has NEVER installed the global bootstrap (`$MAKAKOO_HOME/bootstrap/global.md`
-        # absent), stay strictly confined to scoped memory-only repair; never invoke
-        # global audit/heal that would inject legacy bootstrap/MCP/hooks into
-        # never-infected hosts.
-        if not (makakoo_home() / "bootstrap" / "global.md").is_file():
-            if scoped_had_drift:
-                now = datetime.now().strftime("%H:%M:%S")
-                post_state = "STILL DIRTY" if scoped_still_dirty else "clean"
-                lines = [
-                    f"- [[Makakoo Watchdog]] caught memory-only drift at {now}",
-                    *[f"  - {note}" for note in scoped_notes],
-                    f"  - Post-heal verify: {post_state}",
-                ]
-                append_journal("\n".join(lines))
-                return 1 if scoped_still_dirty else 0
-            return 0
+    # Triage #3 (Codex P1-3): NEVER run global repair while any memory-only
+    # pending operation is unresolved.
+    if pending_ops:
+        try:
+            fresh_state = load_memory_state()
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            stamp = datetime.now().strftime("%H:%M:%S")
+            append_journal(
+                f"- [[Makakoo Watchdog]] revocation state error at {stamp}: {exc}"
+            )
+            print(
+                f"watchdog-infect: failed to reload memory revocation state: {exc}",
+                file=sys.stderr,
+            )
+            return 2
+        if fresh_state["pendingOps"]:
+            now = datetime.now().strftime("%H:%M:%S")
+            lines = [
+                f"- [[Makakoo Watchdog]] skipped global audit at {now}: unresolved memory-only pending operation(s)",
+                *[f"  - {note}" for note in scoped_notes],
+            ]
+            append_journal("\n".join(lines))
+            return 1
 
-    # Step 2: Global drift audit (unchanged for plain global users with no state).
+    # Step 2: Global drift audit — NEVER infer consent from `bootstrap/global.md`.
+    # Only refresh non-revoked, non-memory-only hosts that still have an existing
+    # global-infect block on disk that drifted (never add absent hosts).
     verify = run_makakoo(makakoo, "infect", "--verify", "--json")
     if verify.returncode not in (0, 1):
         stamp = datetime.now().strftime("%H:%M:%S")
@@ -515,28 +542,23 @@ def tick(makakoo: str) -> int:
         # Silent — no journal, no output. Healthy tick.
         return 0
 
-    # Global drift detected on non-revoked global hosts.
+    # Global drift detected on hosts with an existing global-infect block.
+    # ALWAYS pass explicit `--target` so absent/revoked/memory-only hosts are
+    # never added or clobbered.
     issue_count, drift_desc = summarise_drift(data)
-    if scoped_hosts:
-        # Hybrid install: restrict global heal strictly to non-revoked,
-        # non-memory-only dirty targets so scoped memory-only hosts are never
-        # clobbered with a legacy global bootstrap.
-        global_targets = [
-            str(t["name"])
-            for t in data.get("targets", [])
-            if not t.get("clean", True)
-            and str(t.get("name", "")).lower() not in revoked_hosts
-            and str(t.get("name", "")).lower() not in set(scoped_hosts)
-        ]
-        if global_targets:
-            heal = run_makakoo(makakoo, "infect", "--global", "--target", ",".join(global_targets))
-            heal_cmd_desc = f"`makakoo infect --global --target {','.join(global_targets)}`"
-        else:
-            heal = subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
-            heal_cmd_desc = "no-op (no eligible global targets)"
+    global_targets = [
+        str(t["name"])
+        for t in data.get("targets", [])
+        if not t.get("clean", True)
+        and str(t.get("name", "")).lower() not in revoked_hosts
+        and str(t.get("name", "")).lower() not in set(scoped_hosts)
+    ]
+    if global_targets:
+        heal = run_makakoo(makakoo, "infect", "--global", "--target", ",".join(global_targets))
+        heal_cmd_desc = f"`makakoo infect --global --target {','.join(global_targets)}`"
     else:
-        heal = run_makakoo(makakoo, "infect", "--global")
-        heal_cmd_desc = "`makakoo infect --global`"
+        heal = subprocess.CompletedProcess(args=[], returncode=0, stdout="", stderr="")
+        heal_cmd_desc = "no-op (no eligible global targets)"
 
     # Re-verify; retry once to absorb transient FS races.
     post = run_makakoo(makakoo, "infect", "--verify", "--json")
