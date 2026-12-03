@@ -24,7 +24,27 @@
 //! [`super::writer::render_opencode_entry`]; this module renders only the
 //! body that goes between them.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// Return the canonical shared-memory directories that the memory-only pointer
+/// instructs an agent to read, rooted strictly under `makakoo_home` using
+/// component-wise joins (never mixing separators on Windows).
+pub fn memory_only_read_paths(makakoo_home: &Path) -> Vec<PathBuf> {
+    let brain = makakoo_home.join("data").join("Brain");
+    vec![
+        makakoo_home.join("data").join("auto-memory"),
+        brain.join("journals"),
+        brain.join("pages"),
+    ]
+}
+
+/// Path to the persona-free generated instruction file referenced by OpenCode's
+/// `instructions` array (`$MAKAKOO_HOME/bootstrap/memory-instructions.md`).
+pub fn memory_instructions_path(makakoo_home: &Path) -> PathBuf {
+    makakoo_home
+        .join("bootstrap")
+        .join("memory-instructions.md")
+}
 
 /// Render the pointer body for the markdown slots. Caller wraps it with
 /// the START/END markers via [`super::writer::render_markdown_block`].
@@ -63,23 +83,20 @@ pub fn render_pointer_for_opencode(canonical_path: &Path) -> String {
     )
 }
 
-/// Render the memory-only pointer body for markdown slots.
+/// Render the memory-only pointer body for markdown slots and OpenCode's
+/// generated `$MAKAKOO_HOME/bootstrap/memory-instructions.md` using explicit
+/// resolved shared-memory directories.
 ///
 /// Confined strictly to shared memory paths and query/sync commands — no
 /// persona rules, no MCP/hook instructions, and no hardcoded user paths.
-pub fn render_memory_only_pointer_body(makakoo_home: &Path) -> String {
-    // Join one component at a time so Windows paths never mix separators.
-    let brain = makakoo_home.join("data").join("Brain");
-    let auto_memory = makakoo_home
-        .join("data")
-        .join("auto-memory")
-        .join("MEMORY.md");
-    let journals = brain.join("journals").join("YYYY_MM_DD.md");
-    let pages = format!(
-        "{}{}",
-        brain.join("pages").display(),
-        std::path::MAIN_SEPARATOR
-    );
+pub fn render_memory_only_pointer_body_for_paths(
+    auto_memory_dir: &Path,
+    journals_dir: &Path,
+    pages_dir: &Path,
+) -> String {
+    let auto_memory = auto_memory_dir.join("MEMORY.md");
+    let journals = journals_dir.join("YYYY_MM_DD.md");
+    let pages = format!("{}{}", pages_dir.display(), std::path::MAIN_SEPARATOR);
     format!(
         "**Makakoo Shared Memory.** Cross-session shared memory is enabled for this CLI.\n\
          \n\
@@ -92,6 +109,82 @@ pub fn render_memory_only_pointer_body(makakoo_home: &Path) -> String {
         journals.display(),
         pages,
     )
+}
+
+/// Render the memory-only pointer body for markdown slots.
+///
+/// Confined strictly to shared memory paths and query/sync commands — no
+/// persona rules, no MCP/hook instructions, and no hardcoded user paths.
+pub fn render_memory_only_pointer_body(makakoo_home: &Path) -> String {
+    let paths = memory_only_read_paths(makakoo_home);
+    render_memory_only_pointer_body_for_paths(&paths[0], &paths[1], &paths[2])
+}
+
+/// Extract the three shared-memory directories (`auto-memory`, `Brain/journals`,
+/// `Brain/pages`) from an installed memory-only pointer body (either Markdown or
+/// legacy CW-4.1 single-line OpenCode prose).
+pub fn extract_memory_paths_from_pointer(text: &str) -> Option<Vec<PathBuf>> {
+    // 1. Standard Markdown pointer body (used in CLAUDE.md, GEMINI.md,
+    //    legacy AGENTS.md, and OpenCode's generated memory-instructions.md).
+    if let (Some(am_line), Some(bp_line)) = (
+        text.find("- **Auto-memory index:** `"),
+        text.find("- **Brain journals and pages:** `"),
+    ) {
+        let am_rest = &text[am_line + "- **Auto-memory index:** `".len()..];
+        let am_file = am_rest.split('`').next()?;
+        let am_dir = strip_last_component(am_file, "MEMORY.md")?;
+
+        let bp_rest = &text[bp_line + "- **Brain journals and pages:** `".len()..];
+        let mut bp_parts = bp_rest.split('`');
+        let journals_file = bp_parts.next()?;
+        let _between = bp_parts.next()?;
+        let pages_raw = bp_parts.next()?;
+
+        let journals_dir = strip_last_component(journals_file, "YYYY_MM_DD.md")?;
+        let pages_dir = strip_trailing_sep(pages_raw);
+        if !pages_dir.is_empty() {
+            return Some(vec![
+                PathBuf::from(am_dir),
+                PathBuf::from(journals_dir),
+                PathBuf::from(pages_dir),
+            ]);
+        }
+    }
+
+    // 2. Legacy CW-4.1 single-line OpenCode prose entry.
+    if let (Some(read_pos), Some(under_pos)) = (
+        text.find("Makakoo Shared Memory. Read "),
+        text.find("Brain journals and pages live under "),
+    ) {
+        let am_rest = &text[read_pos + "Makakoo Shared Memory. Read ".len()..];
+        let am_file = am_rest.split(" at session start").next()?;
+        let am_dir = strip_last_component(am_file, "MEMORY.md")?;
+
+        let brain_rest = &text[under_pos + "Brain journals and pages live under ".len()..];
+        let brain_raw = brain_rest.split(" (journals/").next()?;
+        let brain_dir = PathBuf::from(strip_trailing_sep(brain_raw));
+        return Some(vec![
+            PathBuf::from(am_dir),
+            brain_dir.join("journals"),
+            brain_dir.join("pages"),
+        ]);
+    }
+
+    None
+}
+
+fn strip_last_component<'a>(path: &'a str, expected_leaf: &str) -> Option<&'a str> {
+    let trimmed = path.strip_suffix(expected_leaf)?;
+    let dir = strip_trailing_sep(trimmed);
+    if dir.is_empty() {
+        None
+    } else {
+        Some(dir)
+    }
+}
+
+fn strip_trailing_sep(path: &str) -> &str {
+    path.trim_end_matches(['/', '\\'])
 }
 
 /// Render the single-line memory-only pointer body for the OpenCode JSON

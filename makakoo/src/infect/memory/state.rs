@@ -179,6 +179,75 @@ impl MemoryInfectState {
         self.entries.iter().find(|e| e.host == host_lc)
     }
 
+    pub fn entries_for_host(&self, host: &str) -> Vec<&LedgerEntry> {
+        let host_lc = host.to_ascii_lowercase();
+        self.entries.iter().filter(|e| e.host == host_lc).collect()
+    }
+
+    pub fn pending_ops_for_host(&self, host: &str) -> Vec<&PendingOp> {
+        let host_lc = host.to_ascii_lowercase();
+        self.pending_ops
+            .iter()
+            .filter(|p| p.host == host_lc)
+            .collect()
+    }
+
+    /// Find an OpenCode slot ledger entry at `resolved_real_path`, checking the
+    /// current path-entry block ID first and falling back to the legacy CW-4.1
+    /// tagged-prose block ID so migration and undo work seamlessly.
+    pub fn find_opencode_slot_entry(&self, resolved_real_path: &str) -> Option<&LedgerEntry> {
+        self.find_entry(
+            "opencode",
+            resolved_real_path,
+            crate::infect::slots::MEMORY_OPENCODE_BLOCK_ID,
+        )
+        .or_else(|| {
+            self.find_entry(
+                "opencode",
+                resolved_real_path,
+                crate::infect::slots::MEMORY_OPENCODE_LEGACY_BLOCK_ID,
+            )
+        })
+    }
+
+    /// Return the host name if `resolved_real_path` is recorded in `entries` or
+    /// `pending_ops` for any host other than `host`.
+    pub fn find_other_host_recording(&self, host: &str, resolved_real_path: &str) -> Option<&str> {
+        let host_lc = host.to_ascii_lowercase();
+        if let Some(e) = self
+            .entries
+            .iter()
+            .find(|e| e.host != host_lc && e.resolved_real_path == resolved_real_path)
+        {
+            return Some(e.host.as_str());
+        }
+        if let Some(p) = self
+            .pending_ops
+            .iter()
+            .find(|p| p.host != host_lc && p.resolved_real_path == resolved_real_path)
+        {
+            return Some(p.host.as_str());
+        }
+        None
+    }
+
+    /// Return `true` if any slot ledger entry (excluding generated instruction
+    /// file rows themselves) references `instruction_file_path` by exact string
+    /// equality.
+    pub fn any_host_references_instruction_file(&self, instruction_file_path: &str) -> bool {
+        self.entries.iter().any(|e| {
+            if e.block_id == crate::infect::slots::MEMORY_INSTRUCTIONS_FILE_BLOCK_ID {
+                return false;
+            }
+            if let Ok(decoded) = serde_json::from_str::<String>(&e.entry_bytes) {
+                if decoded == instruction_file_path {
+                    return true;
+                }
+            }
+            e.entry_bytes == instruction_file_path
+        })
+    }
+
     pub fn upsert_entry(&mut self, entry: LedgerEntry) {
         if let Some(slot) = self.entries.iter_mut().find(|e| {
             e.host == entry.host
@@ -257,6 +326,23 @@ pub fn state_dir_path(home: &Path, xdg_state_home: Option<&Path>) -> PathBuf {
 /// Canonical HOME-scoped state file: `${XDG_STATE_HOME:-$HOME/.local/state}/makakoo/memory-infect.json`.
 pub fn state_file_path(home: &Path, xdg_state_home: Option<&Path>) -> PathBuf {
     state_dir_path(home, xdg_state_home).join(STATE_FILENAME)
+}
+
+/// Classify a state load failure into a stable machine-readable error code for
+/// `makakoo infect --verify --json`'s error envelope.
+pub fn classify_state_error_code(err: &anyhow::Error) -> &'static str {
+    let msg = format!("{err:#}");
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("failed to open")
+        || lower.contains("failed to read")
+        || lower.contains("failed to fstat")
+        || lower.contains("cannot inspect state file")
+        || lower.contains("permission denied")
+    {
+        "state-unreadable"
+    } else {
+        "state-malformed"
+    }
 }
 
 /// Strictly validate a parsed v1 `MemoryInfectState`.

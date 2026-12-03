@@ -132,6 +132,14 @@ pub enum MemoryHost {
     OpenCode,
 }
 
+/// Stable slot serialization format reported by `--memory-only --verify --json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum VerifySlotFormat {
+    Markdown,
+    OpencodeJson,
+}
+
 /// Per-host confinement scope: approved directories, approved exact canonical
 /// slot files, and forbidden roots belonging to other hosts.
 #[derive(Debug, Clone)]
@@ -222,6 +230,15 @@ impl MemoryHost {
         }
     }
 
+    pub fn verify_format(&self) -> VerifySlotFormat {
+        match self {
+            MemoryHost::OpenCode => VerifySlotFormat::OpencodeJson,
+            MemoryHost::Codex | MemoryHost::Claude | MemoryHost::Gemini => {
+                VerifySlotFormat::Markdown
+            }
+        }
+    }
+
     pub fn block_id(&self) -> &'static str {
         match self {
             MemoryHost::OpenCode => MEMORY_OPENCODE_BLOCK_ID,
@@ -237,6 +254,27 @@ impl MemoryHost {
         }
     }
 
+    /// Whether this host is supported for memory-only `infect` / `repair` in v1
+    /// (Decision D15: Codex memory is out of v1 because `$HOME/AGENTS.md` is not
+    /// loaded by stock Codex inside repositories).
+    pub fn is_supported_v1(&self) -> bool {
+        !matches!(self, MemoryHost::Codex)
+    }
+
+    /// Default slot path under `$HOME` without env overrides.
+    pub fn default_slot_path(&self, env: &PathEnv) -> PathBuf {
+        match self {
+            MemoryHost::Codex => env.home.join("AGENTS.md"),
+            MemoryHost::Claude => env.home.join(".claude").join("CLAUDE.md"),
+            MemoryHost::Gemini => env.home.join(".gemini").join("GEMINI.md"),
+            MemoryHost::OpenCode => env
+                .home
+                .join(".config")
+                .join("opencode")
+                .join("opencode.json"),
+        }
+    }
+
     /// Resolve the host's memory slot path under `env`.
     pub fn resolve_slot_path(&self, env: &PathEnv) -> PathBuf {
         match self {
@@ -245,6 +283,7 @@ impl MemoryHost {
                 let dir = env
                     .claude_config_dir
                     .as_deref()
+                    .filter(|p| !p.as_os_str().is_empty())
                     .map(|p| expand_tilde_against(p, &env.home))
                     .unwrap_or_else(|| env.home.join(".claude"));
                 dir.join("CLAUDE.md")
@@ -358,7 +397,14 @@ impl MemoryHost {
                     .filter(|p| !p.as_os_str().is_empty())
                 {
                     let expanded = expand_tilde_against(ch, &env.home);
-                    dirs.push(canonicalize_existing_prefix(&expanded)?);
+                    let canon = canonicalize_existing_prefix(&expanded)?;
+                    if real_home.starts_with(&canon) {
+                        bail!(
+                            "refusing CODEX_HOME {} equal to or enclosing $HOME",
+                            canon.display()
+                        );
+                    }
+                    dirs.push(canon);
                 } else {
                     dirs.push(real_home.join(".codex"));
                 }
@@ -371,7 +417,14 @@ impl MemoryHost {
                     .filter(|p| !p.as_os_str().is_empty())
                 {
                     let expanded = expand_tilde_against(cd, &env.home);
-                    dirs.push(canonicalize_existing_prefix(&expanded)?);
+                    let canon = canonicalize_existing_prefix(&expanded)?;
+                    if real_home.starts_with(&canon) {
+                        bail!(
+                            "refusing CLAUDE_CONFIG_DIR {} equal to or enclosing $HOME",
+                            canon.display()
+                        );
+                    }
+                    dirs.push(canon);
                 } else {
                     dirs.push(real_home.join(".claude"));
                 }
@@ -397,8 +450,8 @@ impl MemoryHost {
                     })?;
                     let real_parent = canonicalize_existing_prefix(parent)?;
                     exact_files.push(real_parent.join(file_name));
-                    // Never promote `$HOME` itself into an OpenCode directory root.
-                    if real_parent != real_home {
+                    // Never promote `$HOME` itself (or an ancestor) into an OpenCode directory root.
+                    if !real_home.starts_with(&real_parent) {
                         dirs.push(real_parent);
                     }
                 } else if let Some(oc_home) = env
@@ -407,7 +460,14 @@ impl MemoryHost {
                     .filter(|p| !p.as_os_str().is_empty())
                 {
                     let expanded = expand_tilde_against(oc_home, &env.home);
-                    dirs.push(canonicalize_existing_prefix(&expanded)?);
+                    let canon = canonicalize_existing_prefix(&expanded)?;
+                    if real_home.starts_with(&canon) {
+                        bail!(
+                            "refusing OPENCODE_HOME {} equal to or enclosing $HOME",
+                            canon.display()
+                        );
+                    }
+                    dirs.push(canon);
                 } else if let Some(xdg) = env
                     .xdg_config_home
                     .as_deref()
@@ -457,11 +517,126 @@ impl MemoryHost {
                 other_host_dirs.extend(o_dirs);
                 other_host_files.extend(o_files);
             }
+            // Triage #5 (Codex P1-5): exclude the *resolved* destination of every
+            // other supported host's slot (not only its spelling), so a symlink
+            // like `~/AGENTS.md -> ~/.claude/CLAUDE.md` is refused as a shared
+            // destination even from the target host's side.
+            for candidate in [other.resolve_slot_path(env), other.default_slot_path(env)] {
+                if let Ok(resolved) = fs::canonicalize(&candidate) {
+                    if !other_host_files.contains(&resolved) {
+                        other_host_files.push(resolved);
+                    }
+                } else if let Ok(resolved) = canonicalize_existing_prefix(&candidate) {
+                    if !other_host_files.contains(&resolved) {
+                        other_host_files.push(resolved);
+                    }
+                }
+            }
         }
 
         Ok(ApprovedScope {
             dirs,
             exact_files,
+            other_host_dirs,
+            other_host_files,
+        })
+    }
+
+    /// Confinement scope for disconnecting a previously recorded ledger
+    /// destination `recorded_real_path` even when the env override that created
+    /// it (e.g. `CLAUDE_CONFIG_DIR=A`) is no longer set (Triage #4).
+    ///
+    /// Still rejects forbidden system locations and any path resolving inside
+    /// another host's approved roots or resolved slots.
+    pub fn scope_for_recorded_destination(
+        &self,
+        env: &PathEnv,
+        recorded_real_path: &Path,
+    ) -> Result<ApprovedScope> {
+        if !recorded_real_path.is_absolute() {
+            bail!(
+                "refusing relative recorded destination {}",
+                recorded_real_path.display()
+            );
+        }
+        if recorded_real_path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        {
+            bail!(
+                "refusing recorded destination with parent traversal {}",
+                recorded_real_path.display()
+            );
+        }
+        let real_home = canonicalize_existing_prefix(&env.home)
+            .with_context(|| format!("cannot resolve $HOME {}", env.home.display()))?;
+        let mut other_host_dirs = Vec::new();
+        let mut other_host_files = Vec::new();
+        for &other in MemoryHost::ALL {
+            if other == *self {
+                continue;
+            }
+            match other {
+                MemoryHost::Codex => {
+                    other_host_dirs.push(real_home.join(".codex"));
+                    other_host_files.push(real_home.join("AGENTS.md"));
+                }
+                MemoryHost::Claude => other_host_dirs.push(real_home.join(".claude")),
+                MemoryHost::Gemini => other_host_dirs.push(real_home.join(".gemini")),
+                MemoryHost::OpenCode => {
+                    other_host_dirs.push(real_home.join(".config").join("opencode"))
+                }
+            }
+            if let Ok((o_dirs, o_files)) = other.own_roots_and_files(env, &real_home) {
+                other_host_dirs.extend(o_dirs);
+                other_host_files.extend(o_files);
+            }
+        }
+        Ok(ApprovedScope {
+            dirs: Vec::new(),
+            exact_files: vec![recorded_real_path.to_path_buf()],
+            other_host_dirs,
+            other_host_files,
+        })
+    }
+
+    /// Confinement scope for the persona-free generated OpenCode instruction
+    /// file at `$MAKAKOO_HOME/bootstrap/memory-instructions.md`.
+    pub fn scope_for_memory_instructions_file(
+        env: &PathEnv,
+        makakoo_home: &Path,
+    ) -> Result<ApprovedScope> {
+        let real_mh = canonicalize_existing_prefix(makakoo_home)
+            .with_context(|| format!("cannot resolve MAKAKOO_HOME {}", makakoo_home.display()))?;
+        let bootstrap_dir = canonicalize_existing_prefix(&real_mh.join("bootstrap"))?;
+        if !bootstrap_dir.starts_with(&real_mh) {
+            bail!(
+                "refusing bootstrap directory {} escaping MAKAKOO_HOME {}",
+                bootstrap_dir.display(),
+                real_mh.display()
+            );
+        }
+        let exact_file = bootstrap_dir.join("memory-instructions.md");
+        let real_home = canonicalize_existing_prefix(&env.home)
+            .with_context(|| format!("cannot resolve $HOME {}", env.home.display()))?;
+        let mut other_host_dirs = Vec::new();
+        let mut other_host_files = Vec::new();
+        for &h in MemoryHost::ALL {
+            match h {
+                MemoryHost::Codex => {
+                    other_host_dirs.push(real_home.join(".codex"));
+                    other_host_files.push(real_home.join("AGENTS.md"));
+                }
+                MemoryHost::Claude => other_host_dirs.push(real_home.join(".claude")),
+                MemoryHost::Gemini => other_host_dirs.push(real_home.join(".gemini")),
+                MemoryHost::OpenCode => {
+                    other_host_dirs.push(real_home.join(".config").join("opencode"))
+                }
+            }
+        }
+        Ok(ApprovedScope {
+            dirs: Vec::new(),
+            exact_files: vec![exact_file],
             other_host_dirs,
             other_host_files,
         })
@@ -642,6 +817,27 @@ pub fn canonicalize_existing_prefix(path: &Path) -> Result<PathBuf> {
         }
         Err(e) => bail!("cannot resolve {}: {e}", path.display()),
     }
+}
+
+/// Strictly read-only, non-opening best-effort real path resolution for
+/// diagnostics and `--verify --json` reporting (including refused targets such
+/// as symlinks outside approved roots, FIFOs, and dangling symlinks).
+pub fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    if !path.is_absolute() {
+        return path.to_path_buf();
+    }
+    if let Ok(real) = fs::canonicalize(path) {
+        return real;
+    }
+    if let Ok(real) = canonicalize_existing_prefix(path) {
+        return real;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        if let Ok(real_parent) = canonicalize_existing_prefix(parent) {
+            return real_parent.join(name);
+        }
+    }
+    path.to_path_buf()
 }
 
 fn is_forbidden_system_path(path: &Path) -> bool {
@@ -1183,6 +1379,26 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn shared_destination_symlink_refuses_target_host_too() {
+        // Triage #5 (Codex P1-5): when ~/AGENTS.md -> ~/.claude/CLAUDE.md,
+        // Claude's approved scope MUST also refuse ~/.claude/CLAUDE.md because
+        // it resolves to another supported host's slot!
+        let (_tmp, env) = isolated_env();
+        fs::create_dir_all(env.home.join(".claude")).unwrap();
+        let claude_md = env.home.join(".claude/CLAUDE.md");
+        fs::write(&claude_md, "# Claude\n").unwrap();
+        std::os::unix::fs::symlink(&claude_md, env.home.join("AGENTS.md")).unwrap();
+
+        let claude_scope = MemoryHost::Claude.approved_scope(&env).unwrap();
+        let err = resolve_safe_target(&claude_md, &claude_scope).unwrap_err();
+        assert!(
+            err.to_string().contains("another host"),
+            "expected shared-destination refusal from Claude side, got: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn regular_file_or_dangling_link_dotdir_does_not_count_as_present() {
         let (_tmp, env) = isolated_env();
 
@@ -1237,5 +1453,100 @@ mod tests {
         assert!(safe_unlink_pending_tmp(&sym_tmp, &target).is_err());
         assert!(victim.exists());
         assert!(fs::symlink_metadata(&sym_tmp).is_ok());
+    }
+
+    #[test]
+    fn four_host_slot_path_resolution_is_cross_platform_and_exact() {
+        let root = if cfg!(windows) {
+            PathBuf::from(r"C:\Users\alice")
+        } else {
+            PathBuf::from("/tmp/alice")
+        };
+        let mh = root.join("MAKAKOO");
+        let mut env = PathEnv::isolated(root.clone(), mh);
+
+        // Default resolution for all 4 bounded hosts:
+        assert_eq!(
+            MemoryHost::Codex.resolve_slot_path(&env),
+            root.join("AGENTS.md")
+        );
+        assert_ne!(
+            MemoryHost::Codex.resolve_slot_path(&env),
+            root.join(".codex").join("AGENTS.md")
+        );
+        assert_eq!(
+            MemoryHost::Claude.resolve_slot_path(&env),
+            root.join(".claude").join("CLAUDE.md")
+        );
+        assert_eq!(
+            MemoryHost::Gemini.resolve_slot_path(&env),
+            root.join(".gemini").join("GEMINI.md")
+        );
+        assert_eq!(
+            MemoryHost::OpenCode.resolve_slot_path(&env),
+            root.join(".config").join("opencode").join("opencode.json")
+        );
+
+        // Empty CLAUDE_CONFIG_DIR falls back to ~/.claude/CLAUDE.md (never relative).
+        env.claude_config_dir = Some(PathBuf::from(""));
+        assert_eq!(
+            MemoryHost::Claude.resolve_slot_path(&env),
+            root.join(".claude").join("CLAUDE.md")
+        );
+
+        // CODEX_HOME override does NOT redirect Codex away from $HOME/AGENTS.md.
+        env.codex_home = Some(root.join("custom-codex"));
+        assert_eq!(
+            MemoryHost::Codex.resolve_slot_path(&env),
+            root.join("AGENTS.md")
+        );
+
+        // OpenCode env precedence: OPENCODE_CONFIG > OPENCODE_HOME > XDG_CONFIG_HOME > default.
+        let xdg = root.join("xdg");
+        let oc_home = root.join("oc-home");
+        let oc_cfg = root.join("custom").join("oc.json");
+        env.xdg_config_home = Some(xdg.clone());
+        assert_eq!(
+            MemoryHost::OpenCode.resolve_slot_path(&env),
+            xdg.join("opencode").join("opencode.json")
+        );
+        env.opencode_home = Some(oc_home.clone());
+        assert_eq!(
+            MemoryHost::OpenCode.resolve_slot_path(&env),
+            oc_home.join("opencode.json")
+        );
+        env.opencode_config = Some(oc_cfg.clone());
+        assert_eq!(MemoryHost::OpenCode.resolve_slot_path(&env), oc_cfg);
+
+        // On Windows, verify no resolved slot path mixes forward slashes.
+        #[cfg(windows)]
+        for &host in MemoryHost::ALL {
+            let s = host.resolve_slot_path(&env).to_string_lossy().to_string();
+            assert!(!s.contains('/'), "mixed slash in Windows path: {s}");
+        }
+    }
+
+    #[test]
+    fn override_dir_equal_to_home_is_refused() {
+        let (_tmp, mut env) = isolated_env();
+        env.codex_home = Some(env.home.clone());
+        assert!(
+            MemoryHost::Codex.approved_scope(&env).is_err(),
+            "CODEX_HOME=$HOME must be refused"
+        );
+        env.codex_home = None;
+
+        env.claude_config_dir = Some(env.home.clone());
+        assert!(
+            MemoryHost::Claude.approved_scope(&env).is_err(),
+            "CLAUDE_CONFIG_DIR=$HOME must be refused"
+        );
+        env.claude_config_dir = None;
+
+        env.opencode_home = Some(env.home.clone());
+        assert!(
+            MemoryHost::OpenCode.approved_scope(&env).is_err(),
+            "OPENCODE_HOME=$HOME must be refused"
+        );
     }
 }

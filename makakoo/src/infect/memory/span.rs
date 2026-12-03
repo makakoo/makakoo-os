@@ -96,9 +96,24 @@ pub fn compute_markdown_anchors(post_text: &str, span: (usize, usize)) -> Anchor
     }
 }
 
+/// Decode the JSON-encoded OpenCode `instructions` string stored in
+/// `LedgerEntry::entry_bytes`.
+pub fn decode_opencode_entry_string(entry_bytes: &str) -> Option<String> {
+    serde_json::from_str::<String>(entry_bytes).ok()
+}
+
 /// Compute hashed anchor metadata for an OpenCode JSON entry inside `post_text`.
 pub fn compute_opencode_anchors(post_text: &str) -> Result<AnchorSnapshot> {
-    let insp = inspect_opencode_json(post_text)?;
+    compute_opencode_anchors_for(post_text, &[])
+}
+
+/// Compute hashed anchor metadata for an OpenCode JSON entry identified by
+/// exact path equality (`exact_targets`) or legacy CW-4.1 tag.
+pub fn compute_opencode_anchors_for(
+    post_text: &str,
+    exact_targets: &[&str],
+) -> Result<AnchorSnapshot> {
+    let insp = inspect_opencode_json_with_targets(post_text, exact_targets)?;
     let (Some(instr_m_idx), Some(arr), Some(elem_idx)) = (
         insp.instructions_member_idx,
         insp.instructions_array.as_ref(),
@@ -417,17 +432,14 @@ pub fn plan_markdown_undo(current: &str, entry: &LedgerEntry) -> Result<UndoPlan
 
     // Edited elsewhere, owned block untouched and un-relocated:
     // remove ONLY the exact stored separator_before + entry + separator_after bytes.
+    // Never unlink a file the user has edited since infect wrote it.
     let restored_before = &before[..before.len() - entry.separator_before_bytes.len()];
     let restored_after = &after[entry.separator_after_bytes.len()..];
     let mut out = String::with_capacity(restored_before.len() + restored_after.len());
     out.push_str(restored_before);
     out.push_str(restored_after);
 
-    if entry.created_file && out.is_empty() {
-        Ok(UndoPlan::Unlink)
-    } else {
-        Ok(UndoPlan::Write(out))
-    }
+    Ok(UndoPlan::Write(out))
 }
 
 // ───────────────────────────────────────────────────────────────────────────
@@ -471,16 +483,32 @@ pub struct OpencodeJsonInspection {
     pub instructions_member_idx: Option<usize>,
     pub instructions_array: Option<JsonArraySpan>,
     pub memory_elem_idx: Option<usize>,
+    /// True when `memory_elem_idx` matched a legacy CW-4.1 `[makakoo:infect-memory`
+    /// inline-prose entry rather than an exact file-path entry.
+    pub memory_elem_is_legacy_tag: bool,
     pub legacy_elem_idx: Option<usize>,
 }
 
-/// Render the tagged string value stored inside OpenCode's `instructions` array.
+/// Render the tagged string value stored inside OpenCode's `instructions` array
+/// (legacy CW-4.1 format, retained for migration/compat tests).
 pub fn render_memory_opencode_value(body: &str) -> String {
     format!("{} {}", MEMORY_JSON_TAG_PREFIX, body.trim())
 }
 
-/// Strictly parse and span-index an OpenCode JSON config document.
+/// Strictly parse and span-index an OpenCode JSON config document (matching
+/// legacy `[makakoo:infect-memory` and `[harvey:infect-global` tags).
 pub fn inspect_opencode_json(raw: &str) -> Result<OpencodeJsonInspection> {
+    inspect_opencode_json_with_targets(raw, &[])
+}
+
+/// Strictly parse and span-index an OpenCode JSON config document, identifying
+/// the owned memory entry by **exact string equality** against `exact_targets`
+/// (typically the absolute path to `$MAKAKOO_HOME/bootstrap/memory-instructions.md`)
+/// or by legacy CW-4.1 `[makakoo:infect-memory` tag.
+pub fn inspect_opencode_json_with_targets(
+    raw: &str,
+    exact_targets: &[&str],
+) -> Result<OpencodeJsonInspection> {
     let val: Value =
         serde_json::from_str(raw).map_err(|e| anyhow!("malformed OpenCode JSON: {e}"))?;
     if !val.is_object() {
@@ -508,6 +536,7 @@ pub fn inspect_opencode_json(raw: &str) -> Result<OpencodeJsonInspection> {
     let instructions_member_idx = instr_indices.first().copied();
     let mut instructions_array = None;
     let mut memory_elem_idx = None;
+    let mut memory_elem_is_legacy_tag = false;
     let mut legacy_elem_idx = None;
 
     if let Some(m_idx) = instructions_member_idx {
@@ -519,23 +548,22 @@ pub fn inspect_opencode_json(raw: &str) -> Result<OpencodeJsonInspection> {
         let mut arr_scanner = JsonScanner::new_at(raw, member.value_start);
         let arr = arr_scanner.scan_array()?;
 
-        let mut mem_matches = Vec::new();
+        let mut mem_matches: Vec<(usize, bool)> = Vec::new();
         let mut legacy_matches = Vec::new();
         for (e_idx, elem) in arr.elements.iter().enumerate() {
             if let Some(s) = elem.decoded_string.as_deref() {
                 let prefix = prefix_chars(s, 48);
-                if prefix.contains(MEMORY_JSON_TAG_FINGERPRINT) {
-                    mem_matches.push(e_idx);
+                let is_legacy_mem_tag = prefix.contains(MEMORY_JSON_TAG_FINGERPRINT);
+                let is_exact_target = exact_targets.iter().any(|t| !t.is_empty() && *t == s);
+                if is_exact_target || is_legacy_mem_tag {
+                    mem_matches.push((e_idx, is_legacy_mem_tag));
                 } else if prefix.contains(JSON_TAG_FINGERPRINT) {
                     legacy_matches.push(e_idx);
                 }
             }
         }
         if mem_matches.len() > 1 {
-            bail!(
-                "malformed OpenCode JSON: duplicated {} entries in \"instructions\"",
-                MEMORY_JSON_TAG_FINGERPRINT
-            );
+            bail!("malformed OpenCode JSON: duplicated memory-only entries in \"instructions\"");
         }
         if legacy_matches.len() > 1 {
             bail!(
@@ -543,7 +571,10 @@ pub fn inspect_opencode_json(raw: &str) -> Result<OpencodeJsonInspection> {
                 JSON_TAG_FINGERPRINT
             );
         }
-        memory_elem_idx = mem_matches.first().copied();
+        if let Some(&(idx, is_legacy)) = mem_matches.first() {
+            memory_elem_idx = Some(idx);
+            memory_elem_is_legacy_tag = is_legacy;
+        }
         legacy_elem_idx = legacy_matches.first().copied();
         instructions_array = Some(arr);
     }
@@ -553,6 +584,7 @@ pub fn inspect_opencode_json(raw: &str) -> Result<OpencodeJsonInspection> {
         instructions_member_idx,
         instructions_array,
         memory_elem_idx,
+        memory_elem_is_legacy_tag,
         legacy_elem_idx,
     })
 }
@@ -577,7 +609,7 @@ pub fn plan_opencode_insert(orig: Option<&str>, entry_string: &str) -> Result<Sp
         let post_text = format!("{sep_before}{entry_json}{sep_after}");
         serde_json::from_str::<Value>(&post_text)
             .map_err(|e| anyhow!("internal JSON splice produced invalid JSON: {e}"))?;
-        let anchors = compute_opencode_anchors(&post_text)?;
+        let anchors = compute_opencode_anchors_for(&post_text, &[entry_string])?;
         return Ok(SpliceInsertPlan {
             post_text,
             entry_bytes: entry_json,
@@ -685,7 +717,7 @@ pub fn plan_opencode_insert(orig: Option<&str>, entry_string: &str) -> Result<Sp
 
     serde_json::from_str::<Value>(&post_text)
         .map_err(|e| anyhow!("internal JSON splice produced invalid JSON: {e}"))?;
-    let anchors = compute_opencode_anchors(&post_text)?;
+    let anchors = compute_opencode_anchors_for(&post_text, &[entry_string])?;
 
     Ok(SpliceInsertPlan {
         post_text,
@@ -715,8 +747,54 @@ pub fn plan_opencode_replace(
     out.push_str(&current[elem_span.1..]);
     serde_json::from_str::<Value>(&out)
         .map_err(|e| anyhow!("internal JSON replace produced invalid JSON: {e}"))?;
-    let anchors = compute_opencode_anchors(&out)?;
+    let anchors = compute_opencode_anchors_for(&out, &[new_entry_string])?;
     Ok((out, entry_json, entry_sha256, anchors))
+}
+
+/// Detect whether an owned OpenCode entry that is no longer matched by exact
+/// string equality was modified in place by the user (as opposed to cleanly
+/// removed).
+pub fn detect_opencode_in_place_tamper(
+    current: &str,
+    inspection: &OpencodeJsonInspection,
+    entry: &LedgerEntry,
+) -> Option<String> {
+    if inspection.memory_elem_idx.is_some() {
+        return None;
+    }
+    if let Some(arr) = inspection.instructions_array.as_ref() {
+        if let Some(idx) = entry.opencode_elem_index {
+            if let Some(el) = arr.elements.get(idx) {
+                if sha256_hex(&current.as_bytes()[..el.start]) == entry.prefix_sha256
+                    && sha256_hex(&current.as_bytes()[el.end..]) == entry.suffix_sha256
+                {
+                    return Some(format!(
+                        "owned OpenCode entry {} was modified by user",
+                        entry.block_id
+                    ));
+                }
+            }
+        }
+        // Also catch edits to our `memory-instructions.md` entry even when
+        // the user also modified another key in the same file.
+        let owned_str = decode_opencode_entry_string(&entry.entry_bytes);
+        if owned_str
+            .as_deref()
+            .is_some_and(|s| s.contains("memory-instructions.md"))
+        {
+            for el in &arr.elements {
+                if let Some(s) = el.decoded_string.as_deref() {
+                    if s.contains("memory-instructions.md") && owned_str.as_deref() != Some(s) {
+                        return Some(format!(
+                            "owned OpenCode entry {} was modified by user",
+                            entry.block_id
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Detect whether an unchanged owned OpenCode entry was relocated inside
@@ -776,8 +854,13 @@ pub fn detect_opencode_relocation(
 
 /// Compute the ownership-safe surgical undo plan for an OpenCode JSON file.
 pub fn plan_opencode_undo(current: &str, entry: &LedgerEntry) -> Result<UndoPlan> {
-    let inspection = inspect_opencode_json(current)?;
+    let owned_str = decode_opencode_entry_string(&entry.entry_bytes);
+    let owned_targets: Vec<&str> = owned_str.iter().map(String::as_str).collect();
+    let inspection = inspect_opencode_json_with_targets(current, &owned_targets)?;
     if let Some(reason) = detect_opencode_relocation(current, &inspection, entry) {
+        return Ok(UndoPlan::Conflict(reason));
+    }
+    if let Some(reason) = detect_opencode_in_place_tamper(current, &inspection, entry) {
         return Ok(UndoPlan::Conflict(reason));
     }
 
@@ -802,59 +885,66 @@ pub fn plan_opencode_undo(current: &str, entry: &LedgerEntry) -> Result<UndoPlan
     let after = &current[elem.end..];
 
     // Fast path: completely untouched file -> byte-exact restore or unlink.
-    if sha256_hex(current.as_bytes()) == entry.post_write_file_sha256 {
+    // Triage #1 (Codex P1-1): NEVER unlink a file the user has edited or that
+    // contains any user key or other instruction entry. Unlink ONLY if the file
+    // was created by infect, is untouched since infect wrote it, AND holds
+    // nothing whatsoever beyond what infect created.
+    let file_untouched = sha256_hex(current.as_bytes()) == entry.post_write_file_sha256;
+    if file_untouched {
         if entry.created_file {
-            return Ok(UndoPlan::Unlink);
-        }
-        if !before.ends_with(&entry.separator_before_bytes)
-            || !after.starts_with(&entry.separator_after_bytes)
-        {
-            return Ok(UndoPlan::Conflict(format!(
-                "separator bytes around {} no longer match ledger",
-                entry.block_id
-            )));
-        }
-        let restored_before = &before[..before.len() - entry.separator_before_bytes.len()];
-        let restored_after = &after[entry.separator_after_bytes.len()..];
-        let mut restored = String::with_capacity(restored_before.len() + restored_after.len());
-        restored.push_str(restored_before);
-        restored.push_str(restored_after);
+            let holds_only_owned = entry.created_instructions_key
+                && inspection.root.members.len() == 1
+                && arr.elements.len() == 1
+                && before == entry.separator_before_bytes
+                && after == entry.separator_after_bytes;
+            if holds_only_owned {
+                return Ok(UndoPlan::Unlink);
+            }
+            // Fall through to surgical removal — never delete user keys/entries.
+        } else if let Some(expected_pre) = entry.pre_write_file_sha256.as_deref() {
+            if !before.ends_with(&entry.separator_before_bytes)
+                || !after.starts_with(&entry.separator_after_bytes)
+            {
+                return Ok(UndoPlan::Conflict(format!(
+                    "separator bytes around {} no longer match ledger",
+                    entry.block_id
+                )));
+            }
+            let restored_before = &before[..before.len() - entry.separator_before_bytes.len()];
+            let restored_after = &after[entry.separator_after_bytes.len()..];
+            let mut restored = String::with_capacity(restored_before.len() + restored_after.len());
+            restored.push_str(restored_before);
+            restored.push_str(restored_after);
 
-        if let Some(expected_pre) = entry.pre_write_file_sha256.as_deref() {
             if sha256_hex(restored.as_bytes()) != expected_pre {
                 return Ok(UndoPlan::Conflict(format!(
                     "byte-exact pre-write hash mismatch for {}",
                     entry.block_id
                 )));
             }
+            serde_json::from_str::<Value>(&restored)
+                .map_err(|e| anyhow!("restored OpenCode JSON failed validation: {e}"))?;
+            return Ok(UndoPlan::Write(restored));
         }
-        serde_json::from_str::<Value>(&restored)
-            .map_err(|e| anyhow!("restored OpenCode JSON failed validation: {e}"))?;
-        return Ok(UndoPlan::Write(restored));
     }
 
-    // User edited elsewhere; owned entry itself is untouched and un-relocated.
+    // User edited elsewhere (or pointer was updated after user edits); owned
+    // entry itself is untouched and un-relocated. NEVER unlink this file.
     // Whenever our exact recorded separator_before/separator_after bytes are
-    // still intact around our sole element, remove ONLY those exact bytes so
-    // original inner whitespace (e.g. `"instructions":[   ]`) is preserved verbatim!
-    if arr.elements.len() == 1 {
-        if entry.created_instructions_key
-            && inspection.root.members.len() == 1
-            && entry.created_file
-        {
-            return Ok(UndoPlan::Unlink);
-        }
-        if before.ends_with(&entry.separator_before_bytes)
-            && after.starts_with(&entry.separator_after_bytes)
-        {
-            let cut_start = elem.start - entry.separator_before_bytes.len();
-            let cut_end = elem.end + entry.separator_after_bytes.len();
-            let mut exact = String::with_capacity(current.len());
-            exact.push_str(&current[..cut_start]);
-            exact.push_str(&current[cut_end..]);
-            if serde_json::from_str::<Value>(&exact).is_ok() {
-                return Ok(UndoPlan::Write(exact));
-            }
+    // still intact around our sole element and removing them produces valid
+    // JSON, remove ONLY those exact bytes so original inner whitespace (e.g.
+    // `"instructions":[   ]`) is preserved verbatim.
+    if arr.elements.len() == 1
+        && before.ends_with(&entry.separator_before_bytes)
+        && after.starts_with(&entry.separator_after_bytes)
+    {
+        let cut_start = elem.start - entry.separator_before_bytes.len();
+        let cut_end = elem.end + entry.separator_after_bytes.len();
+        let mut exact = String::with_capacity(current.len());
+        exact.push_str(&current[..cut_start]);
+        exact.push_str(&current[cut_end..]);
+        if serde_json::from_str::<Value>(&exact).is_ok() {
+            return Ok(UndoPlan::Write(exact));
         }
     }
 
@@ -867,9 +957,6 @@ pub fn plan_opencode_undo(current: &str, entry: &LedgerEntry) -> Result<UndoPlan
     } else if entry.created_instructions_key {
         let root = &inspection.root;
         if root.members.len() == 1 {
-            if entry.created_file {
-                return Ok(UndoPlan::Unlink);
-            }
             (root.open_brace + 1, root.close_brace)
         } else if instr_m_idx > 0 {
             (
@@ -1438,5 +1525,71 @@ mod tests {
         assert!(validate_toml_document("[mcp_servers.broken\ncommand = \"nope\"").is_err());
         assert!(validate_toml_document("key = \"unterminated").is_err());
         assert!(validate_toml_document("= missing_key").is_err());
+    }
+
+    #[test]
+    fn opencode_created_file_with_user_key_and_pointer_update_never_unlinks_and_preserves_key_byte_exact(
+    ) {
+        // Triage #1 (Codex P1-1): create -> user adds a key -> pointer update -> disconnect.
+        let path_v1 = "/tmp/mh-a/bootstrap/memory-instructions.md";
+        let path_v2 = "/tmp/mh-b/bootstrap/memory-instructions.md";
+        let plan = plan_opencode_insert(None, path_v1).unwrap();
+        let mut ledger = fake_ledger(None, &plan, EditKind::OpencodeJson);
+        assert!(ledger.created_file);
+
+        // User adds a provider key after `"instructions"`.
+        let with_provider = format!(
+            "{{\n  \"instructions\": [\n    \"{}\"\n  ],\n  \"provider\": {{\n    \"openai\": {{\"apiKey\": \"sk-keep\"}}\n  }}\n}}\n",
+            path_v1
+        );
+        // Simulate pointer update after moving MAKAKOO_HOME (must NOT re-baseline created_file!).
+        let insp = inspect_opencode_json_with_targets(&with_provider, &[path_v1]).unwrap();
+        let elem =
+            &insp.instructions_array.as_ref().unwrap().elements[insp.memory_elem_idx.unwrap()];
+        let (post_text, new_entry_json, new_entry_sha, anchors) =
+            plan_opencode_replace(&with_provider, (elem.start, elem.end), path_v2).unwrap();
+        ledger.created_file = false;
+        ledger.pre_write_file_sha256 = None;
+        ledger.post_write_file_sha256 = sha256_hex(post_text.as_bytes());
+        ledger.entry_bytes = new_entry_json;
+        ledger.entry_sha256 = new_entry_sha;
+        ledger.anchor_before_empty = anchors.anchor_before_empty;
+        ledger.entry_start_offset = anchors.entry_start_offset;
+        ledger.prefix_sha256 = anchors.prefix_sha256;
+        ledger.suffix_sha256 = anchors.suffix_sha256;
+        ledger.prefix_line_digests = anchors.prefix_line_digests;
+        ledger.opencode_elem_index = anchors.opencode_elem_index;
+        ledger.prefix_key_digests = anchors.prefix_key_digests;
+
+        let undo = plan_opencode_undo(&post_text, &ledger).unwrap();
+        assert_eq!(
+            undo,
+            UndoPlan::Write(
+                "{\n  \"provider\": {\n    \"openai\": {\"apiKey\": \"sk-keep\"}\n  }\n}\n"
+                    .to_string()
+            ),
+            "disconnect after pointer update must keep user provider key byte-exact"
+        );
+    }
+
+    #[test]
+    fn opencode_exact_path_entry_round_trips_and_detects_in_place_tamper() {
+        let orig = "{\n  \"theme\": \"dark\",\n  \"instructions\": [\n    \"local.md\"\n  ]\n}\n";
+        let path_str = "/tmp/mh/bootstrap/memory-instructions.md";
+        let plan = plan_opencode_insert(Some(orig), path_str).unwrap();
+        let ledger = fake_ledger(Some(orig), &plan, EditKind::OpencodeJson);
+
+        assert_eq!(
+            plan_opencode_undo(&plan.post_text, &ledger).unwrap(),
+            UndoPlan::Write(orig.to_string())
+        );
+
+        let tampered = plan
+            .post_text
+            .replace("memory-instructions.md", "user-edited.md");
+        assert!(matches!(
+            plan_opencode_undo(&tampered, &ledger).unwrap(),
+            UndoPlan::Conflict(_)
+        ));
     }
 }
