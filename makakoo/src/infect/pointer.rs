@@ -63,6 +63,60 @@ pub fn render_pointer_for_opencode(canonical_path: &Path) -> String {
     )
 }
 
+/// Render the memory-only pointer body for markdown slots.
+///
+/// Confined strictly to shared memory paths and query/sync commands — no
+/// persona rules, no MCP/hook instructions, and no hardcoded user paths.
+pub fn render_memory_only_pointer_body(makakoo_home: &Path) -> String {
+    // Join one component at a time so Windows paths never mix separators.
+    let brain = makakoo_home.join("data").join("Brain");
+    let auto_memory = makakoo_home
+        .join("data")
+        .join("auto-memory")
+        .join("MEMORY.md");
+    let journals = brain.join("journals").join("YYYY_MM_DD.md");
+    let pages = format!(
+        "{}{}",
+        brain.join("pages").display(),
+        std::path::MAIN_SEPARATOR
+    );
+    format!(
+        "**Makakoo Shared Memory.** Cross-session shared memory is enabled for this CLI.\n\
+         \n\
+         - **Auto-memory index:** `{}` (read at session start for durable context; record new notes as `<type>_<name>.md` and index them there).\n\
+         - **Brain journals and pages:** `{}` and `{}`.\n\
+         - **Search and sync:** run `makakoo search \"<topic>\"`, `makakoo query \"<question>\"`, or `makakoo sync`.\n\
+         \n\
+         Managed by `makakoo infect --memory-only`. Removing this block stops future memory guidance without erasing saved memory files.",
+        auto_memory.display(),
+        journals.display(),
+        pages,
+    )
+}
+
+/// Render the single-line memory-only pointer body for the OpenCode JSON
+/// `instructions` array. The `[makakoo:infect-memory v1]` tag prefix is
+/// prepended by the memory-only writer.
+pub fn render_memory_only_pointer_for_opencode(makakoo_home: &Path) -> String {
+    let auto_memory = makakoo_home
+        .join("data")
+        .join("auto-memory")
+        .join("MEMORY.md");
+    let brain = format!(
+        "{}{}",
+        makakoo_home.join("data").join("Brain").display(),
+        std::path::MAIN_SEPARATOR
+    );
+    format!(
+        "Makakoo Shared Memory. Read {} at session start for durable cross-session memory. \
+         Brain journals and pages live under {} (journals/YYYY_MM_DD.md and pages/). \
+         Use `makakoo search \"<topic>\"`, `makakoo query \"<question>\"`, and `makakoo sync` \
+         to query or index updates. Managed by `makakoo infect --memory-only`.",
+        auto_memory.display(),
+        brain,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -70,9 +124,9 @@ mod tests {
 
     #[test]
     fn pointer_body_includes_canonical_path() {
-        let p = PathBuf::from("/Users/sebastian/MAKAKOO/bootstrap/global.md");
+        let p = PathBuf::from("/tmp/makakoo-test/bootstrap/global.md");
         let body = render_pointer_body(&p);
-        assert!(body.contains("/Users/sebastian/MAKAKOO/bootstrap/global.md"));
+        assert!(body.contains("/tmp/makakoo-test/bootstrap/global.md"));
         assert!(body.contains("**Harvey**"));
         assert!(body.contains("`makakoo sync`"));
     }
@@ -98,5 +152,41 @@ mod tests {
         assert!(!body.contains('\n'));
         assert!(body.contains("/x/y/z.md"));
         assert!(body.contains("Harvey"));
+    }
+
+    #[test]
+    fn memory_only_pointers_have_no_persona_and_no_hardcoded_user_path() {
+        let mh = PathBuf::from("/tmp/custom-makakoo");
+        let md = render_memory_only_pointer_body(&mh);
+        let oc = render_memory_only_pointer_for_opencode(&mh);
+
+        for text in [&md, &oc] {
+            let lower = text.to_ascii_lowercase();
+            assert!(
+                !lower.contains("harvey"),
+                "persona leaked into memory-only pointer: {text}"
+            );
+            assert!(!lower.contains("sycophancy"), "persona leaked: {text}");
+            assert!(
+                !lower.contains("boss of all other agents"),
+                "persona leaked: {text}"
+            );
+            assert!(
+                !text.contains("/Users/"),
+                "hardcoded /Users/ path leaked: {text}"
+            );
+            assert!(
+                !lower.contains("sebastian"),
+                "hardcoded username leaked: {text}"
+            );
+            let memory_md = mh.join("data").join("auto-memory").join("MEMORY.md");
+            assert!(
+                text.contains(&memory_md.display().to_string()),
+                "pointer must name {}: {text}",
+                memory_md.display()
+            );
+            assert!(text.contains("makakoo sync"));
+        }
+        assert!(!oc.contains('\n'), "opencode pointer must stay single-line");
     }
 }
