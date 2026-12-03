@@ -296,6 +296,23 @@ pub enum Commands {
         /// showing as untracked in `git status`. Opt-in.
         #[arg(long)]
         ignore_derivatives: bool,
+        /// Confined memory-only mode: write ONLY the shared-memory pointer
+        /// block (no persona, GYM hooks, skill/memory symlinks, extension
+        /// hosts, MCP registrations, or orphan cleanup). Requires `--host`.
+        /// Combine with `--verify` for a strictly read-only status check.
+        ///
+        /// Consent state lives in `${XDG_STATE_HOME:-$HOME/.local/state}/makakoo/memory-infect.json`
+        /// (mode 0600, independent of `MAKAKOO_HOME`). Per-file writes coordinate
+        /// through the shared lock protocol in
+        /// `${XDG_STATE_HOME:-$HOME/.local/state}/agent-config-locks/<sha256(realpath)>.lock`
+        /// (statically verifiable dead-owner reclaim on Unix; never steals live or
+        /// unverifiable locks; never steals on Windows).
+        #[arg(long)]
+        memory_only: bool,
+        /// Repeatable host ID for `--memory-only` (supported: codex, claude,
+        /// gemini, opencode). Absent hosts and unnamed hosts are never touched.
+        #[arg(long = "host", value_name = "ID", value_delimiter = ',')]
+        host: Vec<String>,
     },
 
     /// Uninfect CLI global slots — strip the Makakoo bootstrap block
@@ -305,6 +322,15 @@ pub enum Commands {
     /// marker-delimited block, deletes the instructions file if it
     /// would be left empty (infect created it → uninfect removes it),
     /// preserves any prose the user wrote around the block.
+    ///
+    /// With `--memory-only --host <id>`, records a durable revocation in
+    /// `${XDG_STATE_HOME:-$HOME/.local/state}/makakoo/memory-infect.json`
+    /// (independent of `MAKAKOO_HOME`, honored across relaunches by
+    /// `infect --global`, MCP sync, drift repair, `lib-harvey-core`, and the
+    /// watchdog) under the shared per-file lock in
+    /// `${XDG_STATE_HOME:-$HOME/.local/state}/agent-config-locks/`, then
+    /// performs ownership-safe, byte-exact undo of the memory-only block
+    /// without deleting unmanaged or legacy wiring (reported as residual wiring).
     Uninfect {
         /// Restrict to a comma-separated subset of targets
         /// (claude,gemini,codex,opencode,vibe,qwen,cursor,pi,kimi).
@@ -314,6 +340,17 @@ pub enum Commands {
         /// Preview what would be removed without touching any files.
         #[arg(long)]
         dry_run: bool,
+
+        /// Confined memory-only uninfect: durably revoke memory sharing for
+        /// the named `--host` entries and undo owned memory-only blocks
+        /// without touching user edits or other hosts.
+        #[arg(long)]
+        memory_only: bool,
+
+        /// Repeatable host ID for `--memory-only` (supported: codex, claude,
+        /// gemini, opencode).
+        #[arg(long = "host", value_name = "ID", value_delimiter = ',')]
+        host: Vec<String>,
     },
 
     /// Manage runtime-registered custom CLI hosts. Lets `makakoo infect`

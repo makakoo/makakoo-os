@@ -64,13 +64,286 @@ from __future__ import annotations
 import json
 import os
 import re
+import stat
 import tempfile
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any, Dict, List, Literal, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Set, Tuple
 
 from .host_detector import HostType
+
+MEMORY_STATE_SCHEMA_VERSION = 1
+_STATE_ROOT_KEYS = frozenset({"schemaVersion", "revocations", "entries", "pendingOps"})
+_REVOCATION_KEYS = frozenset({"revokedAt", "reason"})
+_LEDGER_ENTRY_KEYS = frozenset({
+    "host",
+    "resolvedRealPath",
+    "blockId",
+    "createdFile",
+    "preWriteFileSha256",
+    "postWriteFileSha256",
+    "entryBytes",
+    "entrySha256",
+    "separatorBeforeBytes",
+    "separatorAfterBytes",
+    "editKind",
+    "createdInstructionsKey",
+    "anchorBeforeEmpty",
+    "entryStartOffset",
+    "prefixSha256",
+    "suffixSha256",
+    "prefixLineDigests",
+    "opencodeElemIndex",
+    "prefixKeyDigests",
+    "writerVersion",
+    "writtenAt",
+    "state",
+})
+_PENDING_OP_KEYS = frozenset({
+    "opId",
+    "host",
+    "resolvedRealPath",
+    "blockId",
+    "action",
+    "preWriteFileSha256",
+    "targetPostWriteFileSha256",
+    "entrySha256",
+    "tmpPath",
+    "startedAt",
+    "pendingEntry",
+})
+_HOST_TYPE_TO_MEMORY_HOST = {
+    HostType.CLAUDE_CODE: "claude",
+    HostType.GEMINI_CLI: "gemini",
+    HostType.CODEX: "codex",
+    HostType.OPENCODE: "opencode",
+    HostType.VIBE: "vibe",
+    HostType.CURSOR: "cursor",
+    HostType.QWEN: "qwen",
+    HostType.PI: "pi",
+    HostType.KIMI: "kimi",
+}
+
+
+def _is_nonempty_str(val: Any) -> bool:
+    return isinstance(val, str) and bool(val.strip())
+
+
+def _is_opt_str(val: Any) -> bool:
+    return val is None or isinstance(val, str)
+
+
+def _validate_ledger_entry(entry: Any) -> None:
+    if not isinstance(entry, dict) or set(entry.keys()) != _LEDGER_ENTRY_KEYS:
+        raise ValueError("memory-infect state ledger entry has missing, extra, or non-object fields")
+    for k in (
+        "host",
+        "resolvedRealPath",
+        "blockId",
+        "postWriteFileSha256",
+        "entrySha256",
+        "prefixSha256",
+        "suffixSha256",
+        "writerVersion",
+        "writtenAt",
+    ):
+        if not _is_nonempty_str(entry[k]):
+            raise ValueError(f"memory-infect ledger entry field {k!r} must be a non-empty string")
+    for k in ("entryBytes", "separatorBeforeBytes", "separatorAfterBytes"):
+        if not isinstance(entry[k], str):
+            raise ValueError(f"memory-infect ledger entry field {k!r} must be a string")
+    if not _is_opt_str(entry["preWriteFileSha256"]):
+        raise ValueError("memory-infect ledger entry 'preWriteFileSha256' must be string or null")
+    for k in ("createdFile", "createdInstructionsKey", "anchorBeforeEmpty"):
+        if type(entry[k]) is not bool:
+            raise ValueError(f"memory-infect ledger entry field {k!r} must be a boolean")
+    if type(entry["entryStartOffset"]) is not int or entry["entryStartOffset"] < 0:
+        raise ValueError("memory-infect ledger entry 'entryStartOffset' must be a non-negative integer")
+    oc_idx = entry["opencodeElemIndex"]
+    if oc_idx is not None and (type(oc_idx) is not int or oc_idx < 0):
+        raise ValueError("memory-infect ledger entry 'opencodeElemIndex' must be null or non-negative int")
+    for k in ("prefixLineDigests", "prefixKeyDigests"):
+        if not isinstance(entry[k], list) or not all(isinstance(x, str) for x in entry[k]):
+            raise ValueError(f"memory-infect ledger entry field {k!r} must be a list of strings")
+    if entry["editKind"] not in ("markdown-block", "opencode-json"):
+        raise ValueError(f"memory-infect ledger entry has invalid editKind: {entry['editKind']!r}")
+    if entry["state"] not in ("owned", "conflict"):
+        raise ValueError(f"memory-infect ledger entry has invalid state: {entry['state']!r}")
+
+
+def _validate_pending_op(op: Any) -> None:
+    if not isinstance(op, dict) or set(op.keys()) != _PENDING_OP_KEYS:
+        raise ValueError("memory-infect state pendingOp has missing, extra, or non-object fields")
+    for k in ("opId", "host", "resolvedRealPath", "blockId", "entrySha256", "startedAt"):
+        if not _is_nonempty_str(op[k]):
+            raise ValueError(f"memory-infect pendingOp field {k!r} must be a non-empty string")
+    for k in ("preWriteFileSha256", "targetPostWriteFileSha256", "tmpPath"):
+        if not _is_opt_str(op[k]):
+            raise ValueError(f"memory-infect pendingOp field {k!r} must be string or null")
+    if op["action"] not in ("install", "update", "undo"):
+        raise ValueError(f"memory-infect pendingOp has invalid action: {op['action']!r}")
+    if op["pendingEntry"] is not None:
+        _validate_ledger_entry(op["pendingEntry"])
+
+
+def memory_state_path(home: Optional[Path] = None) -> Path:
+    """Resolve HOME-scoped `${XDG_STATE_HOME:-$HOME/.local/state}/makakoo/memory-infect.json`."""
+    resolved_home = Path(home) if home is not None else Path.home()
+    env_home = Path(os.path.expanduser("~"))
+    use_env_xdg = home is None or resolved_home.resolve() == env_home.resolve()
+    xdg = os.environ.get("XDG_STATE_HOME", "") if use_env_xdg else ""
+    if xdg and os.path.isabs(xdg):
+        base = Path(xdg)
+    else:
+        base = resolved_home / ".local" / "state"
+    return base / "makakoo" / "memory-infect.json"
+
+
+def load_memory_infect_state(home: Optional[Path] = None) -> Dict[str, Any]:
+    """Strictly load and validate v1 HOME-scoped memory-infect state.
+
+    Returns an empty v1 structure if the file does not exist. Raises ValueError
+    or OSError (fail closed) on symlinks, non-regular files, unreadable files,
+    malformed JSON, incomplete/mistyped v1 fields, or unknown schemaVersion.
+    """
+    path = memory_state_path(home)
+    try:
+        lst = os.lstat(path)
+    except FileNotFoundError:
+        return {"schemaVersion": MEMORY_STATE_SCHEMA_VERSION, "revocations": {}, "entries": [], "pendingOps": []}
+
+    if stat.S_ISLNK(lst.st_mode):
+        raise ValueError(f"refusing symlinked memory state file: {path}")
+    if not stat.S_ISREG(lst.st_mode):
+        raise ValueError(f"refusing non-regular memory state file: {path}")
+
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = os.open(str(path), flags)
+    try:
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            raise ValueError(f"refusing non-regular memory state file: {path}")
+        with os.fdopen(fd, "rb") as f:
+            raw = f.read().decode("utf-8")
+            fd = -1
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+    data = json.loads(raw)
+    if not isinstance(data, dict):
+        raise ValueError("memory-infect state root must be a JSON object")
+    if set(data.keys()) != _STATE_ROOT_KEYS:
+        raise ValueError(
+            f"memory-infect state v1 requires exact keys {sorted(_STATE_ROOT_KEYS)}, got {sorted(data.keys())}"
+        )
+    sv = data["schemaVersion"]
+    if type(sv) is not int or sv != MEMORY_STATE_SCHEMA_VERSION:
+        raise ValueError(f"unsupported or mistyped memory-infect schemaVersion: {sv!r}")
+
+    revocations = data["revocations"]
+    if not isinstance(revocations, dict):
+        raise ValueError("memory-infect state 'revocations' must be an object")
+    for host_key, rec in revocations.items():
+        if not _is_nonempty_str(host_key):
+            raise ValueError("memory-infect state revocation key must be a non-empty string")
+        if not isinstance(rec, dict) or set(rec.keys()) != _REVOCATION_KEYS:
+            raise ValueError(f"memory-infect revocation record for {host_key!r} is incomplete or invalid")
+        if not _is_nonempty_str(rec["revokedAt"]) or not _is_nonempty_str(rec["reason"]):
+            raise ValueError(f"memory-infect revocation record for {host_key!r} has invalid fields")
+
+    entries = data["entries"]
+    if not isinstance(entries, list):
+        raise ValueError("memory-infect state 'entries' must be an array")
+    for entry in entries:
+        _validate_ledger_entry(entry)
+
+    pending_ops = data["pendingOps"]
+    if not isinstance(pending_ops, list):
+        raise ValueError("memory-infect state 'pendingOps' must be an array")
+    for op in pending_ops:
+        _validate_pending_op(op)
+
+    return data
+
+
+def _canonicalize_existing_prefix(path: Path) -> Path:
+    tail: List[str] = []
+    cur = path
+    while True:
+        if cur.exists() or cur.is_symlink():
+            try:
+                base = cur.resolve(strict=False)
+            except OSError:
+                base = cur
+            for seg in reversed(tail):
+                base = base / seg
+            return base
+        parent = cur.parent
+        if parent == cur:
+            return path
+        tail.append(cur.name)
+        cur = parent
+
+
+def _revoked_destination_paths(home: Path, revoked_hosts: Set[str]) -> Set[Path]:
+    blocked: Set[Path] = set()
+    if "claude" in revoked_hosts:
+        blocked.add(_canonicalize_existing_prefix(home / ".claude" / "CLAUDE.md"))
+        ccd = os.environ.get("CLAUDE_CONFIG_DIR", "")
+        if ccd:
+            blocked.add(_canonicalize_existing_prefix(Path(os.path.expanduser(ccd)) / "CLAUDE.md"))
+    if "gemini" in revoked_hosts:
+        blocked.add(_canonicalize_existing_prefix(home / ".gemini" / "GEMINI.md"))
+    if "codex" in revoked_hosts:
+        blocked.add(_canonicalize_existing_prefix(home / "AGENTS.md"))
+        blocked.add(_canonicalize_existing_prefix(home / ".codex" / "instructions.md"))
+    if "opencode" in revoked_hosts:
+        blocked.add(_canonicalize_existing_prefix(home / ".config" / "opencode" / "opencode.json"))
+        oc_cfg = os.environ.get("OPENCODE_CONFIG", "")
+        oc_home = os.environ.get("OPENCODE_HOME", "")
+        xdg_cfg = os.environ.get("XDG_CONFIG_HOME", "")
+        if oc_cfg:
+            blocked.add(_canonicalize_existing_prefix(Path(os.path.expanduser(oc_cfg))))
+        elif oc_home:
+            blocked.add(_canonicalize_existing_prefix(Path(os.path.expanduser(oc_home)) / "opencode.json"))
+        elif xdg_cfg and os.path.isabs(xdg_cfg):
+            blocked.add(_canonicalize_existing_prefix(Path(xdg_cfg) / "opencode" / "opencode.json"))
+    return blocked
+
+
+def _slot_revocation_reason(home: Path, slot: "GlobalSlot", path: Path, revoked_hosts: Set[str]) -> Optional[str]:
+    if not revoked_hosts:
+        return None
+    canonical_name = _HOST_TYPE_TO_MEMORY_HOST.get(slot.host, slot.label.lower())
+    if canonical_name in revoked_hosts or slot.label.lower() in revoked_hosts:
+        return f"memory revoked for host {canonical_name}"
+    resolved_dest = _canonicalize_existing_prefix(path)
+    if resolved_dest in _revoked_destination_paths(home, revoked_hosts):
+        return f"memory revoked for destination {resolved_dest}"
+    return None
+
+
+def _symlink_host_name(link_path: Path) -> Optional[str]:
+    parts = [p.lower() for p in link_path.parts]
+    if ".claude" in parts:
+        return "claude"
+    if ".gemini" in parts:
+        return "gemini"
+    if ".codex" in parts:
+        return "codex"
+    if "opencode" in parts:
+        return "opencode"
+    if ".vibe" in parts:
+        return "vibe"
+    if ".cursor" in parts:
+        return "cursor"
+    if ".qwen" in parts:
+        return "qwen"
+    if ".pi" in parts:
+        return "pi"
+    return None
 
 
 # ─── Bootstrap block version + content ─────────────────────────
@@ -884,6 +1157,10 @@ class GlobalInfector:
         refuses to touch it and reports the conflict — the user must
         manually move the content into the canonical location first.
         """
+        # Fail closed if durable memory-infect revocation state is invalid.
+        state = load_memory_infect_state(self.home)
+        revoked_hosts = {h.lower() for h in state["revocations"].keys()}
+
         # Ensure the canonical directory exists before creating links
         AUTO_MEMORY_CANONICAL.mkdir(parents=True, exist_ok=True)
 
@@ -891,6 +1168,17 @@ class GlobalInfector:
         canonical = AUTO_MEMORY_CANONICAL.resolve()
 
         for link_path in _all_memory_symlinks():
+            host_name = _symlink_host_name(link_path)
+            if host_name and host_name in revoked_hosts:
+                results.append(
+                    SymlinkStatus(
+                        link_path,
+                        target=None,
+                        ok=True,
+                        reason=f"skipped (memory revoked for {host_name})",
+                    )
+                )
+                continue
             if link_path.is_symlink():
                 try:
                     current_target = link_path.resolve()
@@ -1069,6 +1357,20 @@ class GlobalInfector:
         skip_missing: bool = True,
     ) -> GlobalInfectResult:
         path = self.home / slot.rel_path
+        try:
+            state = load_memory_infect_state(self.home)
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            return GlobalInfectResult(
+                slot.host,
+                path,
+                SlotStatus.ERROR,
+                error=f"invalid memory-infect revocation state: {exc}",
+            )
+        revoked_hosts = {h.lower() for h in state["revocations"].keys()}
+        rev_reason = _slot_revocation_reason(self.home, slot, path, revoked_hosts)
+        if rev_reason is not None:
+            return GlobalInfectResult(slot.host, path, SlotStatus.SKIPPED, error=rev_reason)
+
         try:
             if slot.format == "markdown":
                 result = self._install_markdown(slot, path, dry_run=dry_run, skip_missing=skip_missing)

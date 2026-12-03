@@ -116,15 +116,21 @@ impl McpTarget {
 
     /// Path under `$HOME` where the CLI keeps a per-user memory dir
     /// (symlinked to the canonical `data/auto-memory`).
-    pub fn memory_rel_path(&self) -> Option<&'static str> {
+    ///
+    /// Claude Code keys project directories by a slug derived from the
+    /// resolved `makakoo_home` path so no user-specific path is hardcoded.
+    pub fn memory_path_for_home(&self, home: &Path, makakoo_home: &Path) -> Option<PathBuf> {
         match self {
-            McpTarget::Claude => Some(".claude/projects/-Users-sebastian-MAKAKOO/memory"),
-            McpTarget::Gemini => Some(".gemini/memory"),
-            McpTarget::Codex => Some(".codex/memory"),
-            McpTarget::OpenCode => Some(".config/opencode/memory"),
-            McpTarget::Vibe => Some(".vibe/memory"),
-            McpTarget::Qwen => Some(".qwen/memory"),
-            McpTarget::Cursor => Some(".cursor/memory"),
+            McpTarget::Claude => {
+                let slug = claude_project_slug(makakoo_home);
+                Some(home.join(".claude/projects").join(slug).join("memory"))
+            }
+            McpTarget::Gemini => Some(home.join(".gemini/memory")),
+            McpTarget::Codex => Some(home.join(".codex/memory")),
+            McpTarget::OpenCode => Some(home.join(".config/opencode/memory")),
+            McpTarget::Vibe => Some(home.join(".vibe/memory")),
+            McpTarget::Qwen => Some(home.join(".qwen/memory")),
+            McpTarget::Cursor => Some(home.join(".cursor/memory")),
         }
     }
 
@@ -150,6 +156,23 @@ impl McpTarget {
         }
         None
     }
+}
+
+/// Encode a directory path using Claude Code's project-directory slug
+/// convention (non-alphanumeric characters other than `-` and `_` become `-`).
+pub fn claude_project_slug(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let trimmed = raw.trim_end_matches(['/', '\\']);
+    trimmed
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -208,5 +231,37 @@ mod tests {
         assert!(McpTarget::Claude.skills_rel_path().is_none());
         assert!(McpTarget::Codex.skills_rel_path().is_none());
         assert!(McpTarget::Cursor.skills_rel_path().is_none());
+    }
+
+    #[test]
+    fn target_paths_have_no_hardcoded_user_paths() {
+        let home = Path::new("/tmp/h");
+        let mh = Path::new("/tmp/m");
+        for t in McpTarget::all() {
+            let cfg = t.config_path_for_home(home);
+            assert!(
+                !cfg.to_string_lossy().contains("/Users/"),
+                "config path leaked /Users/: {}",
+                cfg.display()
+            );
+            let bs = home.join(t.bootstrap_rel_path());
+            assert!(
+                !bs.to_string_lossy().contains("/Users/"),
+                "bootstrap path leaked /Users/: {}",
+                bs.display()
+            );
+            if let Some(mem) = t.memory_path_for_home(home, mh) {
+                let s = mem.to_string_lossy();
+                assert!(!s.contains("/Users/"), "memory path leaked /Users/: {s}");
+                assert!(
+                    !s.to_ascii_lowercase().contains("sebastian"),
+                    "memory path leaked hardcoded username: {s}"
+                );
+            }
+        }
+        assert_eq!(
+            McpTarget::Claude.memory_path_for_home(home, mh),
+            Some(PathBuf::from("/tmp/h/.claude/projects/-tmp-m/memory"))
+        );
     }
 }

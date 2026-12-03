@@ -8,6 +8,24 @@ Entries are added on every tagged release. The GitHub Release workflow at
 via `generate_release_notes: true` — this file is the curated long-form
 complement, focused on user-visible changes and migration notes.
 
+## [Unreleased]
+
+### Added
+
+- **Confined, host-scoped memory-only infect (`makakoo infect --memory-only --host <id>`).**
+  - Added repeatable `--host <id>` (`codex`, `claude`, `gemini`, `opencode`) alongside `--memory-only` on `makakoo infect`, `makakoo uninfect`, and `makakoo infect --memory-only --verify` (with optional `--json`).
+  - Memory-only mode writes strictly a persona-free shared-memory pointer block (`<!-- makakoo:infect-memory START v1 -->` for Markdown slots, `[makakoo:infect-memory v1]` in OpenCode's `instructions` array) with no Harvey persona rules, GYM hooks, skill or memory symlinks, extension host writes, MCP registrations, or orphan cleanup. Absent hosts (including regular-file or dangling-link dotdirs without a local binary) and unnamed hosts are never created or modified.
+  - Per-host approved-root confinement restricts Codex to `$CODEX_HOME` / `~/.codex` plus exact `~/AGENTS.md` (never `$HOME` as a whole), Claude to `$CLAUDE_CONFIG_DIR` / `~/.claude`, Gemini to `~/.gemini`, and OpenCode to its resolved config directory, refusing any symlink resolving outside the host's roots or into another host's roots.
+  - Moved durable host revocations, ownership ledger, and write-ahead `pendingOp` records to a HOME-scoped directory independent of `MAKAKOO_HOME`: `${XDG_STATE_HOME:-$HOME/.local/state}/makakoo/memory-infect.json` (dir `0700`, file `0600`, atomic writes, strict v1 schema validation in both Rust and Python failing closed on incomplete, mistyped, unknown-version, symlinked, or unreadable state).
+  - Implemented the shared tool-neutral v1 per-file lock protocol in `makakoo/src/infect/config_lock.rs` under `${XDG_STATE_HOME:-$HOME/.local/state}/agent-config-locks/<sha256(realpath)>.lock` (`create_new` JSON records with `v`, `tool`, `pid`, OS `bootId` via `kern.bootsessionuuid` (stable across wall-clock steps) / `/proc/sys/kernel/random/boot_id`, and `startTimeMs` via `sysctl KERN_PROC_PID` / `/proc/<pid>/stat` — no `ps lstart` or hostname). Reclaims verifiably dead owners atomically via rename-to-claim + re-verify + unlink (restoring on race), prevents same-process thread stealing via an in-process registry, never steals unverifiable locks (timing out with path and manual remedy), and allows free-lock acquisition without stealing on Windows.
+  - Hardened revocation coverage across `makakoo infect --global`, `--target`, custom hosts, Codex MCP `model_instructions_file`, drift audits (distinct `makakoo:infect-memory` vs `harvey:infect-global` checks with full-block SHA-256 verification and `revoked` reporting), `lib-harvey-core` Python global installer, and `plugins-core/watchdog-infect/watchdog.py` (scoped repair via `infect --memory-only --host <id>` for authorized memory-only hosts). Revocation never deletes unmanaged or legacy wiring and reports it as residual wiring (`legacy-bootstrap-present`, `codex-model-instructions-present`), while `verify` reports `revoked-block-present` (not clean) when a revoked host's owned block remains.
+  - Hardened surgical text-span editing and crash recovery: write-ahead `pendingOp` recorded before staging validated sibling temp files (`.<basename>.makakoo.<pid>.<uuid>.tmp`), pre-commit realpath + `(dev, ino)` + SHA-256 verification under the lock immediately before rename/unlink, recovery that never clears revocations, exact separator removal preserving user newlines and OpenCode `instructions` whitespace on edited-file undo, and relocation conflict detection.
+  - Unified OpenCode config path resolution to follow `OPENCODE_CONFIG` → `OPENCODE_HOME` → `XDG_CONFIG_HOME/opencode` → `~/.config/opencode`.
+
+### Fixed
+
+- Removed the hardcoded user-specific Claude project memory path from `makakoo/src/infect/mcp/target.rs`; Claude's memory path is now derived dynamically from the resolved `$MAKAKOO_HOME`.
+
 ## [0.4.2] - 2026-11-25
 
 ### Added

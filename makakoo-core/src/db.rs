@@ -1061,13 +1061,16 @@ mod tests {
             .unwrap();
         }
 
+        // Open every connection before any thread waits on the barrier: a
+        // failed open inside a thread would panic before `wait()` and leave
+        // the other threads blocked forever (hung CI for 50+ minutes).
+        let conns: Vec<_> = (0..4).map(|_| open_db(&path).unwrap()).collect();
         let barrier = std::sync::Arc::new(std::sync::Barrier::new(4));
-        let handles: Vec<_> = (0..4)
-            .map(|_| {
-                let p = path.clone();
+        let handles: Vec<_> = conns
+            .into_iter()
+            .map(|conn| {
                 let b = std::sync::Arc::clone(&barrier);
                 std::thread::spawn(move || {
-                    let conn = open_db(&p).unwrap();
                     b.wait();
                     run_migrations(&conn).unwrap();
                     assert_eq!(schema_version(&conn).unwrap(), SCHEMA_VERSION);
