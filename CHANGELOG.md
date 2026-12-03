@@ -10,6 +10,8 @@ complement, focused on user-visible changes and migration notes.
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-03
+
 ### Added
 
 - **Confined, host-scoped memory-only infect (`makakoo infect --memory-only --host <id>`).**
