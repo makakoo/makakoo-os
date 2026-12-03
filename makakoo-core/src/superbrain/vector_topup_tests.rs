@@ -17,6 +17,33 @@ use crate::superbrain::folder_index::IndexModelState;
 use crate::superbrain::store::{unpack_vector, SuperbrainStore};
 use crate::superbrain::vector_model::{rebuild_brain_vectors, EMBED_MODEL_CHANGED_REASON};
 
+/// Build a scoped capture dispatcher whose WARN events can never be dropped by
+/// tracing's process-wide callsite interest cache.
+///
+/// Parallel tests in this binary hit the same `warn!` callsites with no
+/// subscriber at all, which caches `Interest::never` for them; the scoped
+/// capture then stays empty (deterministic under `cargo test superbrain::`,
+/// intermittent in the full suite, frequent on Windows CI). A process-wide
+/// WARN-level global default that writes to `io::sink` keeps those callsites
+/// enabled, so the scoped capture below always receives the event.
+fn scoped_capture_dispatch<S>(subscriber: S) -> tracing::Dispatch
+where
+    S: tracing::Subscriber + Send + Sync + 'static,
+{
+    static GLOBAL_WARN_SINK: std::sync::Once = std::sync::Once::new();
+    GLOBAL_WARN_SINK.call_once(|| {
+        let sink = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(std::io::sink)
+            .finish();
+        // Another test may already own the global default; any WARN-enabled
+        // global keeps the interest cache correct, so ignore that error.
+        let _ = tracing::subscriber::set_global_default(sink);
+        tracing::callsite::rebuild_interest_cache();
+    });
+    tracing::Dispatch::new(subscriber)
+}
+
 #[derive(Clone, Default)]
 struct LogBuf(Arc<Mutex<Vec<u8>>>);
 
@@ -162,9 +189,10 @@ async fn top_up_retries_failed_16_doc_chunk_one_by_one_and_skips_only_bad_doc() 
         .with_ansi(false)
         .with_writer(move || log_sink.clone())
         .finish();
+    let dispatch = scoped_capture_dispatch(subscriber);
     let written = store
         .sync_vectors_with_embedder(&bulk, 16)
-        .with_subscriber(subscriber)
+        .with_subscriber(dispatch)
         .await
         .unwrap();
 
@@ -222,9 +250,10 @@ async fn top_up_retries_failed_16_doc_chunk_one_by_one_and_skips_only_bad_doc() 
         .with_ansi(false)
         .with_writer(move || log_sink2.clone())
         .finish();
+    let dispatch2 = scoped_capture_dispatch(subscriber2);
     let written2 = store
         .sync_vectors_with_embedder(&bulk, 16)
-        .with_subscriber(subscriber2)
+        .with_subscriber(dispatch2)
         .await
         .unwrap();
     assert_eq!(written2, 0);
