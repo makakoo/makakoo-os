@@ -264,6 +264,7 @@ def _write_revocations(
     hosts: list[str],
     schema_version: object = 1,
     entries: list[dict] | None = None,
+    pending_ops: list[dict] | None = None,
 ) -> Path:
     state_dir = home / ".local" / "state" / "makakoo"
     state_dir.mkdir(parents=True, exist_ok=True)
@@ -275,13 +276,37 @@ def _write_revocations(
             for h in hosts
         },
         "entries": entries if entries is not None else [],
-        "pendingOps": [],
+        "pendingOps": pending_ops if pending_ops is not None else [],
     }
     path.write_text(json.dumps(payload), encoding="utf-8")
     return path
 
 
+def _sample_pending_op(host: str, home: Path) -> dict:
+    return {
+        "opId": "op-1234-1",
+        "host": host,
+        "resolvedRealPath": str(home / f".{host}" / f"{host.upper()}.md"),
+        "blockId": "block:makakoo:infect-memory",
+        "action": "install",
+        "preWriteFileSha256": None,
+        "targetPostWriteFileSha256": "b" * 64,
+        "entrySha256": "c" * 64,
+        "tmpPath": None,
+        "startedAt": "2026-12-02T12:00:00Z",
+        "pendingEntry": None,
+    }
+
+
+def _install_global_bootstrap(makakoo_dir: Path | None = None) -> None:
+    mh = makakoo_dir if makakoo_dir is not None else watchdog.makakoo_home()
+    global_bs = mh / "bootstrap" / "global.md"
+    global_bs.parent.mkdir(parents=True, exist_ok=True)
+    global_bs.write_text("# Global bootstrap\n", encoding="utf-8")
+
+
 def test_revoked_host_memory_drift_is_ignored_without_healing(fake_home, journal_after, monkeypatch):
+    _install_global_bootstrap()
     _write_revocations(fake_home, ["codex"])
     calls = []
 
@@ -313,7 +338,7 @@ def test_revoked_host_persists_across_relaunch_while_other_hosts_still_heal(
         _cp(
             _dirty_payload({
                 "codex": ["bootstrap-missing"],
-                "claude": ["bootstrap-missing"],
+                "claude": ["bootstrap-stale"],
             }),
             1,
         ),
@@ -333,12 +358,13 @@ def test_revoked_host_persists_across_relaunch_while_other_hosts_still_heal(
 
     monkeypatch.setattr(watchdog, "run_makakoo", fake_run)
 
-    # First tick heals claude while ignoring codex's revoked memory drift.
+    # First tick heals claude's drifted existing global block via targeted heal
+    # while ignoring codex's revoked memory drift.
     code1 = watchdog.tick("/fake/makakoo")
     assert code1 == 0
-    assert calls[1] == ("infect", "--global")
+    assert calls[1] == ("infect", "--global", "--target", "claude")
     entry = journal_after()
-    assert "claude (bootstrap-missing)" in entry
+    assert "claude (bootstrap-stale)" in entry
     assert "codex" not in entry
     assert "Post-heal verify: clean" in entry
 
@@ -405,6 +431,7 @@ def test_watchdog_state_is_home_scoped_and_survives_makakoo_home_change(
     # Switch MAKAKOO_HOME to an unrelated directory; HOME stays unchanged.
     mh2 = tmp_path / "makakoo-other"
     mh2.mkdir()
+    _install_global_bootstrap(mh2)
     monkeypatch.setenv("MAKAKOO_HOME", str(mh2))
     monkeypatch.setenv("HARVEY_HOME", str(mh2))
 
@@ -422,8 +449,9 @@ def test_watchdog_state_is_home_scoped_and_survives_makakoo_home_change(
 def test_watchdog_heals_authorized_memory_only_host_via_scoped_repair_not_global(
     fake_home, journal_after, monkeypatch
 ):
-    # Triage #8: authorized memory-only host healed via `infect --memory-only --host X`,
-    # NEVER via `infect --global`, while revoked host is untouched.
+    # Triage #2: authorized memory-only host healed strictly via repair-only
+    # (`infect --memory-only --repair --host X`), NEVER via `infect --memory-only --host X`
+    # and NEVER via `infect --global`.
     _write_revocations(
         fake_home,
         hosts=["codex"],
@@ -434,18 +462,19 @@ def test_watchdog_heals_authorized_memory_only_host_via_scoped_repair_not_global
         "schemaVersion": 1,
         "mode": "memory-only",
         "clean": False,
-        "hosts": [{"host": "claude", "status": "missing", "revoked": False}],
+        "hosts": [{"host": "claude", "status": "missing", "upToDate": False}],
     })
     mem_verify_clean = json.dumps({
         "schemaVersion": 1,
         "mode": "memory-only",
         "clean": True,
-        "hosts": [{"host": "claude", "status": "configured", "revoked": False}],
+        "hosts": [{"host": "claude", "status": "configured", "upToDate": True}],
     })
     sequence = [
         _cp(mem_verify_missing, 1),    # memory-only verify
-        _cp("claude installed\n", 0),  # scoped repair!
+        _cp("claude updated\n", 0),    # consent-checked repair-only!
         _cp(mem_verify_clean, 0),      # post-repair memory-only verify
+        _cp(_dirty_payload({"codex": ["bootstrap-missing"], "gemini": ["bootstrap-missing"]}), 1),
     ]
 
     def fake_run(_mk, *args):
@@ -457,11 +486,12 @@ def test_watchdog_heals_authorized_memory_only_host_via_scoped_repair_not_global
     assert code == 0
     assert calls == [
         ("infect", "--memory-only", "--verify", "--json", "--host", "claude"),
-        ("infect", "--memory-only", "--host", "claude"),
+        ("infect", "--memory-only", "--repair", "--host", "claude"),
         ("infect", "--memory-only", "--verify", "--json", "--host", "claude"),
+        ("infect", "--verify", "--json"),
     ]
     assert not any("--global" in c for c in calls), f"must not run infect --global: {calls}"
-    assert "scoped repair `makakoo infect --memory-only --host claude`" in journal_after()
+    assert "scoped repair `makakoo infect --memory-only --repair --host claude`" in journal_after()
 
 
 def test_watchdog_does_not_overwrite_damaged_memory_only_conflict(
@@ -477,10 +507,11 @@ def test_watchdog_does_not_overwrite_damaged_memory_only_conflict(
         "schemaVersion": 1,
         "mode": "memory-only",
         "clean": False,
-        "hosts": [{"host": "claude", "status": "conflict", "revoked": False}],
+        "hosts": [{"host": "claude", "status": "conflict", "upToDate": False}],
     })
     sequence = [
         _cp(mem_verify_conflict, 1),
+        _cp(_dirty_payload({"gemini": ["bootstrap-missing"]}), 1),
     ]
 
     def fake_run(_mk, *args):
@@ -491,8 +522,10 @@ def test_watchdog_does_not_overwrite_damaged_memory_only_conflict(
     code = watchdog.tick("/fake/makakoo")
     assert code == 1
     assert not any("--global" in c for c in calls)
+    assert not any("--repair" in c for c in calls)
     assert calls == [
         ("infect", "--memory-only", "--verify", "--json", "--host", "claude"),
+        ("infect", "--verify", "--json"),
     ]
     assert "memory-only conflicts (not overwritten): claude (conflict)" in journal_after()
 
@@ -500,11 +533,8 @@ def test_watchdog_does_not_overwrite_damaged_memory_only_conflict(
 def test_watchdog_hybrid_install_targets_only_global_hosts_without_clobbering_scoped(
     fake_home, journal_after, monkeypatch
 ):
-    # Hybrid install: bootstrap/global.md exists AND claude is memory-only managed.
-    global_bs = watchdog.makakoo_home() / "bootstrap" / "global.md"
-    global_bs.parent.mkdir(parents=True, exist_ok=True)
-    global_bs.write_text("# Global bootstrap\n", encoding="utf-8")
-
+    # Hybrid install: cursor has an existing global block with drifted MCP,
+    # claude is memory-only managed, codex is revoked, gemini was never globally infected.
     _write_revocations(
         fake_home,
         hosts=["codex"],
@@ -515,13 +545,29 @@ def test_watchdog_hybrid_install_targets_only_global_hosts_without_clobbering_sc
         "schemaVersion": 1,
         "mode": "memory-only",
         "clean": True,
-        "hosts": [{"host": "claude", "status": "configured", "revoked": False}],
+        "hosts": [{"host": "claude", "status": "configured", "upToDate": True}],
     })
     sequence = [
         _cp(mem_verify_clean, 0),
-        _cp(_dirty_payload({"codex": ["bootstrap-missing"], "claude": [], "cursor": ["mcp-stale-command"]}), 1),
+        _cp(
+            _dirty_payload({
+                "codex": ["bootstrap-missing"],
+                "claude": [],
+                "gemini": ["bootstrap-missing", "mcp-missing"],
+                "cursor": ["mcp-stale-command"],
+            }),
+            1,
+        ),
         _cp("healed cursor\n", 0),
-        _cp(_dirty_payload({"codex": ["bootstrap-missing"], "claude": [], "cursor": []}), 1),
+        _cp(
+            _dirty_payload({
+                "codex": ["bootstrap-missing"],
+                "claude": [],
+                "gemini": ["bootstrap-missing", "mcp-missing"],
+                "cursor": [],
+            }),
+            1,
+        ),
     ]
 
     monkeypatch.setattr(watchdog, "run_makakoo", lambda _mk, *a: calls.append(a) or sequence.pop(0))
@@ -530,3 +576,146 @@ def test_watchdog_hybrid_install_targets_only_global_hosts_without_clobbering_sc
     assert calls[0] == ("infect", "--memory-only", "--verify", "--json", "--host", "claude")
     assert calls[2] == ("infect", "--global", "--target", "cursor")
     assert "cursor (mcp-stale-command)" in journal_after()
+
+
+def test_memory_only_user_with_all_hosts_revoked_never_triggers_global_infect(
+    fake_home, journal_after, monkeypatch
+):
+    # Triage #3 (Codex P1-3): even if a leftover `bootstrap/global.md` exists on
+    # disk, revoking the last scoped host MUST NOT permit `infect --global` to
+    # touch never-infected hosts reporting `bootstrap-missing`.
+    _install_global_bootstrap()
+    _write_revocations(fake_home, ["codex"], entries=[])
+    calls = []
+    monkeypatch.setattr(
+        watchdog,
+        "run_makakoo",
+        lambda _mk, *a: calls.append(a)
+        or _cp(
+            _dirty_payload({
+                "codex": ["bootstrap-missing"],
+                "claude": ["bootstrap-missing", "mcp-missing"],
+                "gemini": ["bootstrap-missing"],
+            }),
+            1,
+        ),
+    )
+    code = watchdog.tick("/fake/makakoo")
+    assert code == 0
+    assert calls == [("infect", "--verify", "--json")], (
+        f"must only run read-only verify and never invoke infect --global: {calls}"
+    )
+    assert journal_after() == ""
+
+
+def test_unresolved_pending_op_blocks_global_audit_and_heal(
+    fake_home, journal_after, monkeypatch
+):
+    # Triage #3 (Codex P1-3): an interrupted first memory-only install with only
+    # an unresolved pendingOp (empty entries + empty revocations) MUST NEVER
+    # fall through to global audit/heal, even when bootstrap/global.md exists.
+    _install_global_bootstrap()
+    _write_revocations(
+        fake_home,
+        hosts=[],
+        entries=[],
+        pending_ops=[_sample_pending_op("claude", fake_home)],
+    )
+    calls = []
+    monkeypatch.setattr(
+        watchdog,
+        "run_makakoo",
+        lambda _mk, *a: calls.append(a) or _cp(_dirty_payload({"cursor": ["bootstrap-stale"]}), 1),
+    )
+    code = watchdog.tick("/fake/makakoo")
+    assert code == 1
+    assert calls == [], f"must not invoke global audit/heal while pendingOp is unresolved: {calls}"
+    assert "unresolved memory-only pending operation" in journal_after()
+
+
+def test_global_repair_refreshes_stale_existing_block_only_without_adding_absent_hosts(
+    fake_home, journal_after, monkeypatch
+):
+    # Triage #3: global repair refreshes hosts with an existing drifted global
+    # block (`bootstrap-stale`) via explicit `--target`, never adding absent hosts
+    # (`bootstrap-missing`) or touching revoked hosts.
+    _write_revocations(fake_home, hosts=["gemini"], entries=[])
+    calls = []
+    sequence = [
+        _cp(
+            _dirty_payload({
+                "cursor": ["bootstrap-stale"],
+                "claude": ["bootstrap-missing", "mcp-missing"],
+                "gemini": ["bootstrap-stale"],
+            }),
+            1,
+        ),
+        _cp("healed cursor\n", 0),
+        _cp(
+            _dirty_payload({
+                "cursor": [],
+                "claude": ["bootstrap-missing", "mcp-missing"],
+                "gemini": ["bootstrap-stale"],
+            }),
+            1,
+        ),
+    ]
+    monkeypatch.setattr(watchdog, "run_makakoo", lambda _mk, *a: calls.append(a) or sequence.pop(0))
+    code = watchdog.tick("/fake/makakoo")
+    assert code == 0
+    assert calls == [
+        ("infect", "--verify", "--json"),
+        ("infect", "--global", "--target", "cursor"),
+        ("infect", "--verify", "--json"),
+    ]
+    assert "cursor (bootstrap-stale)" in journal_after()
+
+
+def test_watchdog_repairs_stale_memory_only_host_and_skips_unsupported_codex(
+    fake_home, journal_after, monkeypatch
+):
+    # Triage #2 + #6 (D15) + #7: stale (`upToDate: false`) authorized host uses
+    # `--memory-only --repair`, while `unsupported` codex is never repaired.
+    _write_revocations(
+        fake_home,
+        hosts=[],
+        entries=[
+            _sample_ledger_entry("claude", fake_home),
+            _sample_ledger_entry("codex", fake_home),
+        ],
+    )
+    calls = []
+    mem_verify_stale = json.dumps({
+        "schemaVersion": 1,
+        "mode": "memory-only",
+        "clean": False,
+        "hosts": [
+            {"host": "claude", "status": "configured", "upToDate": False},
+            {"host": "codex", "status": "unsupported", "upToDate": False},
+        ],
+    })
+    mem_verify_post = json.dumps({
+        "schemaVersion": 1,
+        "mode": "memory-only",
+        "clean": False,
+        "hosts": [
+            {"host": "claude", "status": "configured", "upToDate": True},
+            {"host": "codex", "status": "unsupported", "upToDate": False},
+        ],
+    })
+    sequence = [
+        _cp(mem_verify_stale, 1),
+        _cp("claude updated\n", 0),
+        _cp(mem_verify_post, 1),
+        _cp(_dirty_payload({"gemini": ["bootstrap-missing"]}), 1),
+    ]
+    monkeypatch.setattr(watchdog, "run_makakoo", lambda _mk, *a: calls.append(a) or sequence.pop(0))
+    code = watchdog.tick("/fake/makakoo")
+    assert code == 0
+    assert calls == [
+        ("infect", "--memory-only", "--verify", "--json", "--host", "claude", "--host", "codex"),
+        ("infect", "--memory-only", "--repair", "--host", "claude"),
+        ("infect", "--memory-only", "--verify", "--json", "--host", "claude", "--host", "codex"),
+        ("infect", "--verify", "--json"),
+    ]
+    assert "scoped repair `makakoo infect --memory-only --repair --host claude`" in journal_after()

@@ -144,11 +144,26 @@ impl HookInstallReport {
 /// Install the GYM hook into every `HOOK_SLOTS` slot whose parent CLI
 /// dir (`~/.<cli>/` or `~/.config/<cli>/`) exists. Idempotent.
 pub fn install_gym_hooks(home: &Path, dry_run: bool) -> HookInstallReport {
+    install_gym_hooks_filtered(home, dry_run, None)
+}
+
+/// Filtered variant of [`install_gym_hooks`]: when `target_filter` is `Some`,
+/// only installs hooks for slots matching the filter.
+pub fn install_gym_hooks_filtered(
+    home: &Path,
+    dry_run: bool,
+    target_filter: Option<&[String]>,
+) -> HookInstallReport {
     let mut report = HookInstallReport {
         dry_run,
         ..Default::default()
     };
     for slot in HOOK_SLOTS {
+        if let Some(filter) = target_filter {
+            if !filter.iter().any(|t| t.eq_ignore_ascii_case(slot.name)) {
+                continue;
+            }
+        }
         let result = install_one(slot, home, dry_run);
         report.results.push(result);
     }
