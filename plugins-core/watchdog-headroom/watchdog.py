@@ -82,7 +82,12 @@ def tick() -> int:
     if not script.exists():
         print(json.dumps({"status": "tool-headroom missing", "path": str(script)}))
         return 2
-    run = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, timeout=180)
+    try:
+        run = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, timeout=180)
+    except subprocess.TimeoutExpired:
+        journal("PROBLEM — hook check timed out after 180 s")
+        print(json.dumps({"status": "ensure timed out"}))
+        return 1
     try:
         report = json.loads(run.stdout.strip().splitlines()[-1])
     except Exception:
@@ -93,9 +98,12 @@ def tick() -> int:
     clis = {k: str(report.get(k)) for k in ("claude", "codex", "antigravity")}
     repaired = sorted(k for k, v in clis.items() if v.startswith("added") or "trust-added" in v)
     problems = sorted(f"{k}: {v}" for k, v in clis.items()
-                      if v.startswith(("missing", "unreadable")) or "error" in v or "untrusted" in v)
+                      if v.startswith(("missing", "unreadable"))
+                      or any(bad in v for bad in ("error", "untrusted", "not-listed", "not on PATH")))
     if not report.get("headroom"):
         problems.append("headroom binary does not run")
+    if not report.get("links"):
+        problems.append("~/.local/bin hook links missing or foreign")
     if repaired:
         journal(f"re-registered auto-compression hooks for {', '.join(repaired)}")
 
