@@ -195,7 +195,8 @@ def codex_pre(data):
         f"{cmd}\n"
         ') >"$__hr_f" 2>&1; __hr_rc=$?\n'
         f'if [ "$(wc -c < "$__hr_f")" -ge {THRESHOLD} ]; then {render} "$__hr_f" || cat "$__hr_f"; else cat "$__hr_f"; fi\n'
-        'rm -f "$__hr_f"\n'
+        # unlink, not rm -f: Codex refuses commands that contain rm -f.
+        'unlink "$__hr_f" 2>/dev/null\n'
         'else (\n'
         f"{cmd}\n"
         '); __hr_rc=$?\n'

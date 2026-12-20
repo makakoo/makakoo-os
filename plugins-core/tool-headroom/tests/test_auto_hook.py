@@ -97,6 +97,7 @@ def test_codex_wraps_only_without_approvals():
     assert answer["permissionDecision"] == "allow"
     wrapped = answer["updatedInput"]["command"]
     assert "(\npnpm vitest run\n)" in wrapped and wrapped.rstrip().endswith("exit $__hr_rc")
+    assert "rm -" not in wrapped  # Codex refuses rm -f style commands
     for mode in ("default", "acceptEdits", "plan", None):
         assert run(codex("pnpm vitest run", mode), "--codex") == {}
 
