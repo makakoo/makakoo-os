@@ -52,6 +52,7 @@ version = "^0.1"
 "watchdog-switchailocal" = { version = "*" }
 "agent-pg-watchdog" = { version = "*" }
 "watchdog-infect" = { version = "*" }
+"watchdog-headroom" = { version = "*" }
 "monitor-hackernews" = { version = "*" }
 
 # Mascot GYM — the 5-layer self-improvement flywheel.
@@ -77,13 +78,14 @@ Makakoo Core installed. Plugins registered:
   - bootstrap-fragment-persona-registry — teaches infected CLIs to use it
   - skill-brain-multi-source — Brain source picker + recurring ingest task
   - skill-meta-caveman-voice — terse internal voice for every infected CLI
-  - tool-headroom            — Headroom MCP compression for bulky tool output
+  - tool-headroom            — Headroom: large shell output compressed automatically (Claude Code, Codex, Antigravity) + MCP retrieval
   - agent-browser-harness     — harvey_browse for every CLI (needs Chrome with CDP)
   - agent-switchailocal       — LLM gateway on :18080 (all platforms)
   - makakoo_os_update       (24h — auto-updates Makakoo OS when config/updates.toml mode=auto)
   - watchdog-switchailocal   (300s interval)
   - watchdog-postgres        (900s interval)
   - watchdog-infect          (21600s interval — catches + heals infect drift)
+  - watchdog-headroom        (21600s interval — keeps Headroom hooks wired in, journals zero use)
   - monitor-hackernews       (3600s interval)
   - mascot-gym               (5 SANCHO tasks)
   - plugin_update_check     (24h — auto-updates browser-harness via GitHub releases)
