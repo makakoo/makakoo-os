@@ -10,6 +10,8 @@ complement, focused on user-visible changes and migration notes.
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-20
+
 ### Added
 - `tool-headroom`: any `headroom-auto-hook` already registered (for example the one SleepBanana Desktop installs) now counts as present, so the two never compress the same output twice; Codex trust is still only granted to Makakoo's own hook.
 - Headroom now compresses large shell output automatically in Claude Code, Codex and Antigravity (tool-headroom 0.2.0 hooks). Before, agents had to choose to call it and almost never did. `headroom retrieve <hash>` returns the exact output; diffs, file reads and likely secrets stay exact.
