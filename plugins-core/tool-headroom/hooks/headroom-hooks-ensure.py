@@ -10,6 +10,10 @@ Registers headroom-auto-hook in:
   Antigravity   ~/.gemini/config/hooks.json    PostToolUse  run_command
 A CLI whose home folder is absent is skipped. Every edit keeps the rest of the
 file as it was and writes a one-time .bak-headroom-auto copy first.
+Any headroom-auto-hook already registered (for example the one SleepBanana Desktop
+installs) counts as present, so the two never compress the same output twice.
+Codex trust is only ever granted to this script's own command; another
+headroom-auto-hook's trust is reported, left to whoever installed it.
 
 The report also counts compressions in the last 24 h, so a silent stop shows.
 """
@@ -21,6 +25,7 @@ import glob
 import json
 import os
 import select
+import shlex
 import shutil
 import subprocess
 import sys
@@ -98,11 +103,21 @@ def locked():
             fcntl.flock(handle, fcntl.LOCK_UN)
 
 
+def is_marked(command: object) -> bool:
+    """A headroom-auto-hook command, ours or another installer's (e.g. SleepBanana's)."""
+    try:
+        parts = shlex.split(str(command or ""))
+    except ValueError:
+        return False
+    return bool(parts) and os.path.basename(parts[0]) == MARK
+
+
 def has_mark(groups: list) -> bool:
     return any(
-        MARK in str(h.get("command", ""))
+        is_marked(h.get("command"))
         for g in groups if isinstance(g, dict)
-        for h in g.get("hooks", []) if isinstance(h, dict)
+        for h in (g.get("hooks") if isinstance(g.get("hooks"), list) else ())
+        if isinstance(h, dict)
     )
 
 
@@ -150,9 +165,12 @@ def ensure_agy(apply: bool) -> str:
     data = load_json(path)
     if data is None:
         return "unreadable"
-    entry = data.get("headroom-auto")
-    if isinstance(entry, dict) and entry.get("enabled", True) and has_mark(entry.get("PostToolUse", [])):
-        return "ok"
+    # Hooks are named entries; any enabled one carrying the hook counts (ours is "headroom-auto").
+    for entry in data.values():
+        if isinstance(entry, dict) and entry.get("enabled", True) is not False:
+            post = entry.get("PostToolUse")
+            if isinstance(post, list) and has_mark(post):
+                return "ok"
     if not apply:
         return "missing"
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -206,10 +224,11 @@ def codex_trust(codex: str) -> str:
                 return msg.get("result") or {}
 
     def ours(result: dict) -> list[dict]:
+        """Every headroom-auto-hook Codex lists; only our exact command is ever trusted here."""
         found, keys = [], set()
         for entry in result.get("data", []) or []:
             for hook in entry.get("hooks", []) or []:
-                if str(hook.get("command", "")).strip() == CODEX_CMD and hook.get("key") not in keys:
+                if is_marked(hook.get("command")) and hook.get("key") not in keys:
                     keys.add(hook.get("key"))
                     found.append(hook)
         return found
@@ -221,7 +240,8 @@ def codex_trust(codex: str) -> str:
         if not listed:
             return "not-listed"
         pending = {h["key"]: {"trusted_hash": h["currentHash"]} for h in listed
-                   if h.get("trustStatus") not in (None, "trusted") and h.get("currentHash")}
+                   if str(h.get("command", "")).strip() == CODEX_CMD
+                   and h.get("trustStatus") not in (None, "trusted") and h.get("currentHash")}
         if pending:
             request("config/batchWrite", {
                 "edits": [{"keyPath": "hooks.state", "value": pending, "mergeStrategy": "upsert"}],
