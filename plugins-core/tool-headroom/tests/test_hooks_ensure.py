@@ -151,3 +151,27 @@ def test_codex_does_not_add_a_second_hook(ensure, tmp_path, monkeypatch):
     monkeypatch.setattr(ensure, "find_codex", lambda: None)
     assert ensure.ensure_codex(apply=True) == "ok, codex not on PATH"
     assert path.read_text() == before
+
+
+def test_agy_survives_odd_foreign_entries(ensure, tmp_path):
+    path = tmp_path / ".gemini" / "config" / "hooks.json"
+    write(
+        path,
+        {
+            "not-a-dict": "x",
+            "post-not-a-list": {"PostToolUse": {"matcher": "run_command"}},
+            "hooks-null": {"PostToolUse": [{"matcher": "run_command", "hooks": None}]},
+            "hooks-number": {"PostToolUse": [{"matcher": "run_command", "hooks": 3}, "junk"]},
+            "enabled-null": {"enabled": None, "PostToolUse": [{"hooks": [None, 1, hook("/bin/true")]}]},
+        },
+    )
+    assert ensure.ensure_agy(apply=True) == "added"
+    data = json.loads(path.read_text())
+    assert data["headroom-auto"]["PostToolUse"][0]["hooks"][0]["command"] == ensure.HOOK_CMD
+    assert data["hooks-null"] == {"PostToolUse": [{"matcher": "run_command", "hooks": None}]}
+
+
+def test_claude_survives_null_hooks(ensure, tmp_path):
+    settings = tmp_path / ".claude" / "settings.json"
+    write(settings, {"hooks": {"PostToolUse": [{"matcher": "Bash", "hooks": None}]}})
+    assert ensure.ensure_claude(apply=True) == "added"

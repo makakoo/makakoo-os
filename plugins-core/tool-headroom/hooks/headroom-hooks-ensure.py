@@ -116,7 +116,8 @@ def has_mark(groups: list) -> bool:
     return any(
         is_marked(h.get("command"))
         for g in groups if isinstance(g, dict)
-        for h in g.get("hooks", []) if isinstance(h, dict)
+        for h in (g.get("hooks") if isinstance(g.get("hooks"), list) else ())
+        if isinstance(h, dict)
     )
 
 
