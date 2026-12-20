@@ -82,6 +82,11 @@ regexes = [
     '''d6f6acf6d15072ed3e57a129f9adc2af57cbc4fc022e2b279727805272ccd285''',
     '''GK1234567890abcdef''',
     '''deadbeefcafe1234''',
+
+    # tool-headroom test_auto_hook.py `test_output_with_a_secret_is_never_stored`
+    # (2026-12-20): output that looks like it holds a secret must never be
+    # compressed into the store, so the fixture has to look like one.
+    '''AWS_SECRET_ACCESS_KEY=abcdEFGH1234''',
 ]
 
 # The OKF public-export guard deliberately recognizes PEM private-key
