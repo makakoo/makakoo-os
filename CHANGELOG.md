@@ -10,6 +10,9 @@ complement, focused on user-visible changes and migration notes.
 
 ## [Unreleased]
 
+### Docs
+- The troubleshooting index (`docs/troubleshooting/symptoms.md`) now covers every error `makakoo infect --memory-only` and `makakoo uninfect --memory-only` can print, with what to do for each, so the docs check on `main` is green again.
+
 ## [0.5.1] - 2026-12-20
 
 ### Added
