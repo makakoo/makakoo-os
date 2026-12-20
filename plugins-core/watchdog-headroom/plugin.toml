@@ -1,0 +1,32 @@
+[plugin]
+name = "watchdog-headroom"
+version = "1.0.0"
+kind = "sancho-task"
+language = "python"
+summary = "Keep Headroom auto-compression wired into every agent CLI; journal when it breaks or goes unused"
+license = "MIT"
+
+[source]
+path = "plugins-core/watchdog-headroom"
+
+[abi]
+sancho-task = "^1.0"
+
+[depends]
+python = ">=3.10"
+
+[entrypoint]
+run = "python3 -u watchdog.py"
+
+[capabilities]
+grants = [
+  "brain/write",
+  "exec/shell",
+]
+
+[sancho]
+tasks = [{ name = "watchdog_headroom", interval = "21600s" }]
+
+[state]
+dir = "$MAKAKOO_HOME/state/watchdog-headroom"
+retention = "purge_on_uninstall"

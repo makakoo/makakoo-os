@@ -10,6 +10,10 @@ complement, focused on user-visible changes and migration notes.
 
 ## [Unreleased]
 
+### Added
+- Headroom now compresses large shell output automatically in Claude Code, Codex and Antigravity (tool-headroom 0.2.0 hooks). Before, agents had to choose to call it and almost never did. `headroom retrieve <hash>` returns the exact output; diffs, file reads and likely secrets stay exact.
+- `watchdog-headroom` SANCHO task (every 6 h) re-registers the Headroom hooks when another tool removes them, and journals a problem when agents ran for 24 h with zero compressions.
+
 ## [0.5.0] - 2026-12-03
 
 ### Added

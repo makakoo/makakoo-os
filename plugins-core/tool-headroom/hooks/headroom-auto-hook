@@ -1,0 +1,27 @@
+#!/bin/sh
+# Headroom auto-compression hook front, shared by Claude Code, Codex and Antigravity.
+# Small payloads cannot need compression, so they answer here without starting
+# Python. Codex mode (a PreToolUse rewrite) always goes through.
+self=$0
+while [ -L "$self" ]; do
+  link=$(readlink "$self")
+  case $link in /*) self=$link ;; *) self=$(dirname "$self")/$link ;; esac
+done
+HOOK=$(dirname "$self")/headroom-auto-hook.py
+p=$(cat)
+[ -n "${HEADROOM_AUTO_DEBUG-}" ] && printf '%s\n' "$p" >> "$HEADROOM_AUTO_DEBUG"
+if [ "${1-}" = "--codex" ]; then
+  # Codex rewrites only where approvals are already off; anything else answers here.
+  case $p in *'"bypassPermissions"'*) ;; *) echo '{}'; exit 0 ;; esac
+elif [ "${#p}" -lt "${HEADROOM_AUTO_MIN_BYTES:-4096}" ]; then
+  echo '{}'
+  exit 0
+fi
+PY=${HEADROOM_AUTO_PYTHON-}
+if [ -z "$PY" ]; then
+  for c in python3.13 python3.12 python3.11 python3.10 python3 /usr/local/bin/python3 /opt/homebrew/bin/python3 /usr/bin/python3; do
+    PY=$(command -v "$c" 2>/dev/null) && break
+  done
+fi
+[ -n "$PY" ] && [ -f "$HOOK" ] || { echo '{}'; exit 0; }
+printf '%s' "$p" | "$PY" -S -E "$HOOK" "$@" || echo '{}'

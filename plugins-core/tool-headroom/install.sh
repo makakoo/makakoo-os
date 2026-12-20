@@ -330,5 +330,17 @@ else
   warn "Headroom not installed. Install later with: pipx install --python python3.11 'headroom-ai[mcp]>=0.25.0' || curl -fsSL '$docker_install_url' | bash"
 fi
 
+# Automatic compression: hooks shrink large shell output in Claude Code, Codex
+# and Antigravity, so Headroom works without an agent choosing to call it.
+# MCP alone left Headroom installed but unused (0 compressions on 2026-12-19).
+if [ "${MAKAKOO_HEADROOM_AUTO_HOOKS:-1}" = "1" ] && command -v headroom >/dev/null 2>&1; then
+  hooks_python="$(find_python || command -v python3 || true)"
+  if [ -n "$hooks_python" ] && "$hooks_python" "$script_dir/hooks/headroom-hooks-ensure.py"; then
+    log "automatic compression hooks ready (Claude Code, Codex, Antigravity)"
+  else
+    warn "automatic compression hooks incomplete; re-run: python3 '$script_dir/hooks/headroom-hooks-ensure.py'"
+  fi
+fi
+
 # Install scripts are best-effort; never block a fresh Makakoo OS install.
 exit 0
