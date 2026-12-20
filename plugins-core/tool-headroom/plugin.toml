@@ -1,9 +1,9 @@
 [plugin]
 name = "tool-headroom"
-version = "0.1.2"
+version = "0.2.0"
 kind = "mcp-tool"
 language = "python"
-summary = "Headroom context compression for tool outputs and MCP clients. Installs headroom-ai[mcp] and registers the Headroom MCP server for detected agent hosts."
+summary = "Headroom context compression for agent CLIs: hooks compress large shell output automatically in Claude Code, Codex and Antigravity; MCP server for retrieval."
 authors = ["Chopra Tejas (upstream)", "Makakoo OS contributors (integration)"]
 license = "Apache-2.0"
 homepage = "https://github.com/chopratejas/headroom"

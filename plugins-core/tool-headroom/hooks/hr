@@ -1,0 +1,47 @@
+#!/bin/sh
+# Usage: command | hr [label]. Never feed secrets or exact patches to a CCR.
+# hr reports only input-read failures. To retain the producer's exit status,
+# use setopt pipefail (zsh) or set -o pipefail (bash) in the calling shell.
+umask 077
+headroom=$(command -v headroom 2>/dev/null || printf %s "$HOME/.local/bin/headroom")
+warn() { printf 'hr: %s; passing original unchanged\n' "$1" >&2; }
+
+tmp=$(mktemp -d "${TMPDIR:-/tmp}/hr.XXXXXXXX" 2>/dev/null) || {
+    warn 'temporary directory unavailable'
+    cat
+    exit $?
+}
+trap 'rm -f "$tmp/input" "$tmp/json" "$tmp/rendered"; rmdir "$tmp"' 0
+trap 'exit 1' HUP INT TERM
+
+cat > "$tmp/input" || exit 1
+size=$(wc -c < "$tmp/input")
+if [ "$size" -lt 4096 ]; then
+    cat "$tmp/input"
+    exit 0
+fi
+
+if [ ! -x "$headroom" ]; then
+    warn 'headroom missing'
+elif ! command -v jq >/dev/null 2>&1; then
+    warn 'jq missing'
+elif ! "$headroom" compress --format json < "$tmp/input" > "$tmp/json" 2>/dev/null; then
+    warn 'headroom compress failed'
+# Validate and render the whole response before emitting anything. A transform
+# may embed its own hash in the text; only the outer CCR hash identifies stdin.
+elif jq -s -e -j --arg label "${1-stdin}" '
+    def count_ok: type == "number" and . >= 0 and . == floor;
+    select(length == 1) | .[0] |
+    select((.compressed | type == "string") and
+           (.hash | type == "string" and test("^[0-9a-f]{24}$")) and
+           (.original_tokens | count_ok) and (.compressed_tokens | count_ok)) |
+    .compressed + (if (.compressed | endswith("\n")) then "" else "\n" end) +
+    "hr[\($label | gsub("[[:cntrl:]]"; "_"))]: \(.hash) (\(.original_tokens)→\(.compressed_tokens) tokens) — headroom retrieve \(.hash) for exact\n"
+' "$tmp/json" > "$tmp/rendered" 2>/dev/null; then
+    cat "$tmp/rendered"
+    exit 0
+else
+    warn 'invalid headroom response'
+fi
+cat "$tmp/input"
+exit 0
