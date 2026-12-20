@@ -63,8 +63,9 @@ def test_agy_keeps_exit_line_and_compresses_output():
 
 @pytest.mark.parametrize("cmd", [
     "git diff main", "git -C repo show HEAD", "gh pr diff 12", "cd x && cat src/a.ts", "sed -n 1,400p f",
-    "printenv", "cat .env", "security find-generic-password -s x", "HEADROOM_RAW=1 pnpm test",
-    "pnpm test | hr", "headroom compress < f",
+    "printenv", "printenv DATABASE_URL", "env", "env -0", "export -p", "declare -p", "set", "cat .env",
+    "security find-generic-password -s x", "aws ssm get-parameter --with-decryption --name x", "vault kv get x",
+    "docker inspect web", "HEADROOM_RAW=1 pnpm test", "pnpm test | hr", "headroom compress < f",
 ])
 def test_exact_output_commands_are_left_alone(cmd):
     assert run(claude(cmd, LOG)) == {}
@@ -76,22 +77,59 @@ def test_small_output_and_other_tools_are_left_alone():
     assert run(agy("ls", LOG, tool="view_file")) == {}
 
 
-def test_output_with_a_secret_is_never_stored():
-    assert run(claude("ls", LOG + "\nsk-" + "A" * 30 + "\n")) == {}
+@pytest.mark.parametrize("secret", [
+    "sk-" + "A" * 30, "github_pat_" + "a" * 30, "ASIA" + "B" * 16, "sk_live_" + "c" * 20,
+    "Authorization: Bearer abc.def", "eyJhbGciOiJIUzI1.eyJzdWIiOiIxMjM0.SflKxwRJSMeKKF2QT4fw",
+    "postgres://app:hunter2hunter2@db/x", "AWS_SECRET_ACCESS_KEY=abcdEFGH1234",
+])
+def test_output_with_a_secret_is_never_stored(secret):
+    assert run(claude("ls", LOG + "\n" + secret + "\n")) == {}
+
+
+@needs_headroom
+@pytest.mark.parametrize("cmd", ["env NODE_ENV=test pnpm vitest run", "set -euo pipefail; pnpm vitest run"])
+def test_commands_that_only_set_env_are_still_compressed(cmd):
+    assert "hookSpecificOutput" in run(claude(cmd, LOG))
 
 
 def test_codex_wraps_only_without_approvals():
     answer = run(codex("pnpm vitest run"), "--codex")["hookSpecificOutput"]
     assert answer["permissionDecision"] == "allow"
     wrapped = answer["updatedInput"]["command"]
-    assert "{ pnpm vitest run\n}" in wrapped and wrapped.rstrip().endswith("exit $__hr_rc")
+    assert "(\npnpm vitest run\n)" in wrapped and wrapped.rstrip().endswith("exit $__hr_rc")
     for mode in ("default", "acceptEdits", "plan", None):
         assert run(codex("pnpm vitest run", mode), "--codex") == {}
 
 
-@pytest.mark.parametrize("cmd", ["tail -f x.log", "pnpm dev", "sleep 30", "set -e; make", "cat <<EOF\nx\nEOF", "exit 3"])
-def test_codex_leaves_streaming_and_shell_control_commands_alone(cmd):
+@pytest.mark.parametrize("cmd", ["tail -f x.log", "pnpm dev", "sleep 30", "", "# just a note", "echo hi \\"])
+def test_codex_leaves_streaming_and_unwrappable_commands_alone(cmd):
     assert run(codex(cmd), "--codex") == {}
+
+
+def wrapped_run(cmd, tmp_path, shell="bash"):
+    answer = run(codex(cmd), "--codex")
+    script = answer["hookSpecificOutput"]["updatedInput"]["command"]
+    return subprocess.run([shell, "-c", script], capture_output=True, text=True, timeout=60,
+                          env={**os.environ, "TMPDIR": str(tmp_path)})
+
+
+@pytest.mark.parametrize("cmd,code,text", [
+    ("set -e; echo boom >&2; false; echo never", 1, "boom"),
+    ("echo out; exit 3", 3, "out"),
+    ("tr a-z A-Z <<'EOF'\nline one\nEOF", 0, "LINE ONE"),
+    ("cd / && pwd  # trailing comment", 0, "/"),
+])
+def test_codex_wrapper_keeps_small_output_and_exit_code(tmp_path, cmd, code, text):
+    for shell in ("bash", "zsh") if shutil.which("zsh") else ("bash",):
+        proc = wrapped_run(cmd, tmp_path, shell)
+        assert proc.returncode == code, (shell, proc.stdout, proc.stderr)
+        assert text in proc.stdout and "never" not in proc.stdout
+        assert list(tmp_path.iterdir()) == []
+
+
+def test_codex_wrapper_runs_without_a_writable_tmpdir(tmp_path):
+    proc = wrapped_run("echo still here", tmp_path / "missing")
+    assert proc.returncode == 0 and "still here" in proc.stdout
 
 
 @needs_headroom

@@ -17,12 +17,28 @@ output, and commands that opt out with HEADROOM_RAW=1.
 """
 import json
 import os
+import glob
 import re
+import shlex
 import shutil
 import subprocess
 import sys
 
-HEADROOM = shutil.which("headroom") or os.path.expanduser("~/.local/bin/headroom")
+
+
+def find_headroom():
+    found = shutil.which("headroom")
+    if found:
+        return found
+    home = os.path.expanduser("~")
+    for candidate in [f"{home}/.local/bin/headroom", "/opt/homebrew/bin/headroom", "/usr/local/bin/headroom",
+                      *sorted(glob.glob(f"{home}/Library/Python/*/bin/headroom"), reverse=True)]:
+        if os.access(candidate, os.X_OK):
+            return candidate
+    return "headroom"
+
+
+HEADROOM = find_headroom()
 PYTHON = sys.executable
 SELF = os.path.realpath(__file__)
 THRESHOLD = int(os.environ.get("HEADROOM_AUTO_MIN_BYTES", "4096"))
@@ -41,19 +57,27 @@ FILE_READ_FIRST = re.compile(
     r"^\s*(?:cd\s+[^;&|]+(?:&&|;)\s*)*(cat|sed|nl|bat|head|tail|less|more|xxd|od|hexdump|base64)\b"
 )
 SECRET_CMD = re.compile(
-    r"(^|[;&|(]\s*)(env|printenv|set|export)\s*($|[;&|])|security\s+find-|\.env\b|secret|token|passw|credential"
-    r"|api[_-]?key|private[_-]?key|id_rsa|id_ed25519|\.pem\b|\.p12\b|\bgpg\b|\bop\s+(read|item)"
-    r"|tytus\s+env|gh\s+auth|keychain|\.ssh/|aws\s+configure",
+    # Commands that print the environment: bare `env`/`set`/`export`, `env -0`, `export -p`,
+    # `declare -p`, any `printenv`. `env FOO=1 cmd` and `set -e` run a command instead.
+    r"\bprintenv\b|\benv(\s+-[0-9a-zA-Z]+)*\s*($|[;&|>)])|\bexport(\s+-p)?\s*($|[;&|>)])"
+    r"|\b(declare|typeset)(\s+-[a-zA-Z]+)*\s*($|[;&|>)])|(^|[;&|(]\s*)set\s*($|[;&|>)])"
+    r"|security\s+find-|\.env\b|secret|token|passw"
+    r"|credential|api[_-]?key|private[_-]?key|id_rsa|id_ed25519|\.pem\b|\.p12\b|\bgpg\b|\bop\s+(read|item)"
+    r"|tytus\s+env|gh\s+auth|keychain|\.ssh/|aws\s+(configure|ssm|secretsmanager|sts)|\bvault\b"
+    r"|docker\s+inspect|kubectl\s+get\s+secret|terraform\s+(show|output)|curl\b[^|;&]*\s-v",
     re.IGNORECASE,
 )
 SECRET_TEXT = re.compile(
-    r"-----BEGIN [A-Z ]*PRIVATE KEY-----|\bsk-[A-Za-z0-9_-]{20,}|\bgh[pousr]_[A-Za-z0-9]{30,}"
-    r"|\bAKIA[0-9A-Z]{16}\b|\bxox[abprs]-[A-Za-z0-9-]{10,}|\bAIza[0-9A-Za-z_-]{30,}"
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----|\bsk-[A-Za-z0-9_-]{20,}|\bgh[pousr]_[A-Za-z0-9]{30,}|\bgithub_pat_\w{20,}"
+    r"|\b(AKIA|ASIA)[0-9A-Z]{16}\b|\bxox[abprs]-[A-Za-z0-9-]{10,}|\bAIza[0-9A-Za-z_-]{30,}|\b[sr]k_(live|test)_\w{10,}"
+    r"|Authorization:\s*(Bearer|Basic)\s+\S+|\beyJ[\w-]{8,}\.eyJ[\w-]{8,}\.[\w-]{8,}|://[^/\s:@]+:[^/\s@]+@"
+    r"|(SECRET|PASSWORD|PASSWD|API_KEY|ACCESS_TOKEN|AUTH_TOKEN|PRIVATE_KEY)\w*\s*[:=]\s*\S{8,}",
+    re.IGNORECASE,
 )
 # Long-running or streaming commands: wrapping them would hide live output (Codex only).
 STREAMING_CMD = re.compile(
     r"\btail\s+-[a-zA-Z]*[fF]|\bwatch\b|\b(pnpm|npm|yarn|bun)\s+(run\s+)?(dev|start|serve|watch)\b"
-    r"|\bvite\b(?!st)|\bnodemon\b|\bsleep\s|\bexit\b|\bexec\s|\bset\s+-[a-z]*e|errexit|<<"
+    r"|\bvite\b(?!st)|\bnodemon\b|\bsleep\s"
 )
 
 
@@ -159,12 +183,23 @@ def codex_pre(data):
         or not os.access(PYTHON, os.X_OK)
     ):
         return {}
+    body = [line for line in cmd.splitlines() if line.strip() and not line.strip().startswith("#")]
+    if not body or cmd.rstrip().endswith("\\"):
+        return {}
+    render = f"{shlex.quote(PYTHON)} -S -E {shlex.quote(SELF)} --render"
+    # A subshell keeps set -e, exit and exec inside the command, so the render
+    # step always runs and the command's own exit code is returned.
     wrapped = (
-        '__hr_f=$(mktemp "${TMPDIR:-/tmp}/hr-auto.XXXXXX" 2>/dev/null || echo "${TMPDIR:-/tmp}/hr-auto.$$")\n'
-        "{ " + cmd + "\n"
-        '} >"$__hr_f" 2>&1\n'
-        "__hr_rc=$?\n"
-        f'{PYTHON} -S -E {SELF} --render "$__hr_f"\n'
+        '__hr_f=$(mktemp "${TMPDIR:-/tmp}/hr-auto.XXXXXX" 2>/dev/null || mktemp /tmp/hr-auto.XXXXXX 2>/dev/null)\n'
+        'if [ -n "$__hr_f" ]; then (\n'
+        f"{cmd}\n"
+        ') >"$__hr_f" 2>&1; __hr_rc=$?\n'
+        f'if [ "$(wc -c < "$__hr_f")" -ge {THRESHOLD} ]; then {render} "$__hr_f" || cat "$__hr_f"; else cat "$__hr_f"; fi\n'
+        'rm -f "$__hr_f"\n'
+        'else (\n'
+        f"{cmd}\n"
+        '); __hr_rc=$?\n'
+        "fi\n"
         "exit $__hr_rc"
     )
     updated = dict(tool_input)

@@ -15,11 +15,16 @@ The report also counts compressions in the last 24 h, so a silent stop shows.
 """
 from __future__ import annotations
 
+import contextlib
+import fcntl
+import glob
 import json
 import os
+import select
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -40,19 +45,57 @@ def backup_once(path: Path) -> None:
 
 
 def load_json(path: Path) -> dict | None:
+    """The file's object, {} when absent, None when it is not a JSON object."""
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return {}
     except Exception:
-        return None  # unreadable: never overwrite a file we cannot parse
+        return None  # never overwrite a file we cannot parse
+    return data if isinstance(data, dict) else None
 
 
 def save_json(path: Path, data: dict) -> None:
-    backup_once(path)
-    tmp = path.with_name(path.name + ".headroom-tmp")
-    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    """Write through a symlink, keep the file's mode, replace atomically."""
+    target = path.resolve()
+    target.parent.mkdir(parents=True, exist_ok=True)
+    backup_once(target)
+    mode = target.stat().st_mode & 0o7777 if target.exists() else 0o600
+    fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".headroom-tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(data, indent=2, ensure_ascii=False) + "\n")
+        os.chmod(tmp, mode)
+        os.replace(tmp, target)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        raise
+
+
+def event_list(data: dict, *keys: str) -> list | None:
+    """data[k1][k2]... as a list, created when absent; None when the shape is foreign."""
+    node = data
+    for key in keys[:-1]:
+        child = node.setdefault(key, {})
+        if not isinstance(child, dict):
+            return None
+        node = child
+    leaf = node.setdefault(keys[-1], [])
+    return leaf if isinstance(leaf, list) else None
+
+
+@contextlib.contextmanager
+def locked():
+    """One writer at a time (installer and watchdog may overlap)."""
+    lock_dir = HOME / ".headroom"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    with open(lock_dir / "hooks-ensure.lock", "w") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
 
 
 def has_mark(groups: list) -> bool:
@@ -70,15 +113,14 @@ def ensure_links(apply: bool) -> bool:
         if not target.exists():
             ok = False
             continue
-        if link.resolve() == target.resolve():
+        if link.is_symlink() and link.resolve() == target.resolve():
             continue
-        ok = False
-        if apply:
+        if apply and (link.is_symlink() or not link.exists()):
             BIN.mkdir(parents=True, exist_ok=True)
-            if link.is_symlink() or not link.exists():
-                link.unlink(missing_ok=True)
-                link.symlink_to(target)
-                ok = True
+            link.unlink(missing_ok=True)
+            link.symlink_to(target)
+            continue
+        ok = False  # missing in check mode, or a foreign regular file we leave alone
     return ok
 
 
@@ -89,7 +131,9 @@ def ensure_claude(apply: bool) -> str:
     data = load_json(path)
     if data is None:
         return "unreadable"
-    post = data.setdefault("hooks", {}).setdefault("PostToolUse", [])
+    post = event_list(data, "hooks", "PostToolUse")
+    if post is None:
+        return "unreadable"
     if has_mark(post):
         return "ok"
     if not apply:
@@ -123,44 +167,56 @@ def ensure_agy(apply: bool) -> str:
 
 def codex_trust(codex: str) -> str:
     """Trust our hook the way the Codex TUI's 'Trust all' does, via codex app-server."""
-    proc = subprocess.Popen(
-        [codex, "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL, text=True, bufsize=1,
-    )
+    proc = subprocess.Popen([codex, "app-server"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, bufsize=0)
     deadline = time.time() + 60
+    pending_bytes = bytearray()
     next_id = [0]
+
+    def send(message: dict) -> None:
+        proc.stdin.write((json.dumps(message) + "\n").encode())
+        proc.stdin.flush()
+
+    def next_line() -> bytes:
+        while b"\n" not in pending_bytes:
+            remaining = deadline - time.time()
+            ready, _, _ = select.select([proc.stdout], [], [], max(0.0, remaining))
+            if not ready:
+                raise RuntimeError("codex app-server timed out")
+            chunk = os.read(proc.stdout.fileno(), 65536)
+            if not chunk:
+                raise RuntimeError("codex app-server closed")
+            pending_bytes.extend(chunk)
+        line, _, rest = bytes(pending_bytes).partition(b"\n")
+        pending_bytes[:] = rest
+        return line
 
     def request(method: str, params: dict) -> dict:
         next_id[0] += 1
         rid = next_id[0]
-        proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}) + "\n")
-        proc.stdin.flush()
-        while time.time() < deadline:
-            line = proc.stdout.readline()
-            if not line:
-                raise RuntimeError("codex app-server closed")
+        send({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
+        while True:
             try:
-                msg = json.loads(line)
-            except Exception:
+                msg = json.loads(next_line())
+            except ValueError:
                 continue
             if msg.get("id") == rid:
                 if "error" in msg:
                     raise RuntimeError(str(msg["error"])[:200])
                 return msg.get("result") or {}
-        raise RuntimeError("codex app-server timed out")
 
     def ours(result: dict) -> list[dict]:
-        found = []
+        found, keys = [], set()
         for entry in result.get("data", []) or []:
             for hook in entry.get("hooks", []) or []:
-                if MARK in str(hook.get("command", "")) and hook.get("key") not in {h.get("key") for h in found}:
+                if str(hook.get("command", "")).strip() == CODEX_CMD and hook.get("key") not in keys:
+                    keys.add(hook.get("key"))
                     found.append(hook)
         return found
 
     try:
         request("initialize", {"clientInfo": {"name": "headroom_hooks_ensure", "title": "Headroom", "version": "1"}})
-        proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "initialized"}) + "\n")
-        proc.stdin.flush()
+        send({"jsonrpc": "2.0", "method": "initialized"})
         listed = ours(request("hooks/list", {"cwds": [str(HOME)]}))
         if not listed:
             return "not-listed"
@@ -178,10 +234,20 @@ def codex_trust(codex: str) -> str:
     except Exception as error:
         return f"trust-error: {error}"
     finally:
-        try:
+        with contextlib.suppress(Exception):
             proc.kill()
-        except Exception:
-            pass
+            proc.wait(timeout=5)
+
+
+def find_codex() -> str | None:
+    found = shutil.which("codex")
+    if found:
+        return found
+    for candidate in ("/opt/homebrew/bin/codex", "/usr/local/bin/codex", str(BIN / "codex"),
+                      *sorted(glob.glob(str(HOME / ".nvm/versions/node/*/bin/codex")), reverse=True)):
+        if os.access(candidate, os.X_OK):
+            return candidate
+    return None
 
 
 def ensure_codex(apply: bool) -> str:
@@ -191,7 +257,9 @@ def ensure_codex(apply: bool) -> str:
     data = load_json(path)
     if data is None:
         return "unreadable"
-    pre = data.setdefault("hooks", {}).setdefault("PreToolUse", [])
+    pre = event_list(data, "hooks", "PreToolUse")
+    if pre is None:
+        return "unreadable"
     state = "ok"
     if not has_mark(pre):
         if not apply:
@@ -199,7 +267,7 @@ def ensure_codex(apply: bool) -> str:
         pre.append({"matcher": "^Bash$", "hooks": [{"type": "command", "command": CODEX_CMD, "timeout": 15}]})
         save_json(path, data)
         state = "added"
-    codex = shutil.which("codex")
+    codex = find_codex()
     if not codex:
         return state + ", codex not on PATH"
     if not apply:
@@ -230,7 +298,10 @@ def usage_last_24h() -> dict:
 
 
 def headroom_ok() -> bool:
-    exe = shutil.which("headroom") or str(BIN / "headroom")
+    exe = shutil.which("headroom") or next(
+        (c for c in (str(BIN / "headroom"), "/opt/homebrew/bin/headroom", "/usr/local/bin/headroom",
+                     *sorted(glob.glob(str(HOME / "Library/Python/*/bin/headroom")), reverse=True))
+         if os.access(c, os.X_OK)), "headroom")
     try:
         # version, not compress: a probe compress would count as real use.
         out = subprocess.run([exe, "version"], capture_output=True, text=True, timeout=20)
@@ -241,20 +312,33 @@ def headroom_ok() -> bool:
 
 def main() -> int:
     apply = "--check" not in sys.argv
-    report = {
-        "headroom": headroom_ok(),
-        "links": ensure_links(apply),
-        "claude": ensure_claude(apply),
-        "codex": ensure_codex(apply),
-        "antigravity": ensure_agy(apply),
-        "last_24h": usage_last_24h(),
-    }
+    with locked():
+        report = {
+            "headroom": headroom_ok(),
+            "links": ensure_links(apply),
+            "claude": ensure_claude(apply),
+            "codex": ensure_codex(apply),
+            "antigravity": ensure_agy(apply),
+            "last_24h": usage_last_24h(),
+        }
     print(json.dumps(report))
-    broken = not report["headroom"] or any(
-        str(report[k]).startswith(("missing", "unreadable")) or "error" in str(report[k]) or "untrusted" in str(report[k])
-        for k in ("claude", "codex", "antigravity")
-    )
-    return 1 if broken else 0
+    return 1 if problems(report) else 0
+
+
+def problems(report: dict) -> list[str]:
+    """What is broken in a report; the watchdog journals the same list."""
+    found = []
+    if not report.get("headroom"):
+        found.append("headroom binary does not run")
+    if not report.get("links"):
+        found.append("~/.local/bin hook links missing or foreign")
+    for cli in ("claude", "codex", "antigravity"):
+        state = str(report.get(cli))
+        if state.startswith(("missing", "unreadable")) or any(
+            bad in state for bad in ("error", "untrusted", "not-listed", "not on PATH")
+        ):
+            found.append(f"{cli}: {state}")
+    return found
 
 
 if __name__ == "__main__":
