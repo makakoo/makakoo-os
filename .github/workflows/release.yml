@@ -67,8 +67,22 @@ jobs:
         run: |
           apt-get update
           DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            build-essential ca-certificates curl git libdbus-1-dev libdigest-sha-perl \
+            build-essential ca-certificates curl git gnupg libdbus-1-dev libdigest-sha-perl \
             libssl-dev pkg-config
+          # GCC 9 lacks the AVX-512/Icelake intrinsics the vector index's
+          # SIMD kernels use. Compile C with clang 18; C++ stays on the
+          # system g++ so the libstdc++ floor does not move.
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | gpg --dearmor -o /usr/share/keyrings/llvm.gpg
+          echo "deb [signed-by=/usr/share/keyrings/llvm.gpg] http://apt.llvm.org/focal/ llvm-toolchain-focal-18 main" > /etc/apt/sources.list.d/llvm.list
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends clang-18
+          target_env=$(echo '${{ matrix.target }}' | tr '-' '_')
+          echo "CC_${target_env}=clang-18" >> "$GITHUB_ENV"
+          # clang 18 crashes compiling the Sapphire Rapids FP16 cast kernel.
+          # Vectors are f32, so that kernel is not on Makakoo's path.
+          if [ '${{ matrix.target }}' = x86_64-unknown-linux-gnu ]; then
+            echo "NK_TARGET_SAPPHIRE=0" >> "$GITHUB_ENV"
+          fi
 
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
 

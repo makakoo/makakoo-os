@@ -2316,7 +2316,7 @@ checksum = "670fdfda89751bc4a84ac13eaa63e205cf0fd22b4c9a5fbfa085b63c1f1d3a30"
 
 [[package]]
 name = "makakoo"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2356,7 +2356,7 @@ dependencies = [
 
 [[package]]
 name = "makakoo-client"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "base64 0.22.1",
  "makakoo-core",
@@ -2370,7 +2370,7 @@ dependencies = [
 
 [[package]]
 name = "makakoo-core"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2421,7 +2421,7 @@ dependencies = [
 
 [[package]]
 name = "makakoo-docs-mcp"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "dirs 5.0.1",
@@ -2438,7 +2438,7 @@ dependencies = [
 
 [[package]]
 name = "makakoo-mcp"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2469,7 +2469,7 @@ dependencies = [
 
 [[package]]
 name = "makakoo-platform"
-version = "0.5.2"
+version = "0.5.3"
 dependencies = [
  "anyhow",
  "auto-launch",
