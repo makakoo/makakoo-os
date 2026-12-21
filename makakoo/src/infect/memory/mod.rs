@@ -615,14 +615,6 @@ fn infect_one_host<'a>(
 ) -> MemoryInfectHostResult<'a> {
     let slot_path = host.resolve_slot_path(env);
 
-    if !host.is_present(env) {
-        return MemoryInfectHostResult {
-            host,
-            path: slot_path,
-            outcome: MemoryInfectOutcome::Absent,
-        };
-    }
-
     let approved_scope = match host.approved_scope(env) {
         Ok(s) => s,
         Err(e) => {
@@ -633,6 +625,14 @@ fn infect_one_host<'a>(
             }
         }
     };
+
+    if !host.is_present(env) {
+        return MemoryInfectHostResult {
+            host,
+            path: slot_path,
+            outcome: MemoryInfectOutcome::Absent,
+        };
+    }
 
     let initial_target = match resolve_safe_target(&slot_path, &approved_scope) {
         Ok(t) => t,

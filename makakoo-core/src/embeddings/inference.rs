@@ -16,18 +16,25 @@ pub(super) const SUPPORTED: bool = true;
 
 // Both client roles and concurrent MCP callers share one session. Initialization
 // and inference run on the blocking pool, not on the async request executor.
-static ENGINE: OnceCell<Mutex<Engine>> = OnceCell::new();
+// Cache load failures too: retrying a document must not rehash the bundle.
+static ENGINE: OnceCell<Result<Mutex<Engine>>> = OnceCell::new();
 
 pub(super) fn embed(dir: &Path, inputs: &[String]) -> Result<Vec<Vec<f32>>> {
-    let engine = ENGINE.get_or_try_init(|| {
-        let start = Instant::now();
-        let engine = Engine::load(dir)?;
-        tracing::debug!(
-            elapsed_us = start.elapsed().as_micros(),
-            "local model loaded"
-        );
-        Ok::<_, MakakooError>(Mutex::new(engine))
-    })?;
+    let engine = ENGINE
+        .get_or_init(|| {
+            let start = Instant::now();
+            let engine = Engine::load(dir)?;
+            tracing::debug!(
+                elapsed_us = start.elapsed().as_micros(),
+                "local model loaded"
+            );
+            Ok(Mutex::new(engine))
+        })
+        .as_ref()
+        .map_err(|e| match e {
+            MakakooError::Llm(msg) => MakakooError::llm(msg.clone()),
+            other => MakakooError::llm(other.to_string()),
+        })?;
     let mut engine = engine.lock().map_err(failure)?;
     let start = Instant::now();
     let vectors = inputs

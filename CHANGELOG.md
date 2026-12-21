@@ -17,6 +17,7 @@ complement, focused on user-visible changes and migration notes.
 
 ### Fixed
 - Editing a note invalidates its old embedding so `sync --embed` indexes the new text. Reindexing unchanged text preserves the vector.
+- Custom hosts can only write their bootstrap file inside `$HOME`; names are trimmed, lowercased and deduplicated. Two `embed install` runs at once keep one verified model, a broken model folder is replaced, and `sync --embed` reports a model that fails to load instead of exiting 0 with no vectors.
 
 ### Docs
 - The troubleshooting index (`docs/troubleshooting/symptoms.md`) now covers every error `makakoo infect --memory-only` and `makakoo uninfect --memory-only` can print, with what to do for each, so the docs check on `main` is green again.

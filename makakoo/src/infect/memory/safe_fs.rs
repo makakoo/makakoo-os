@@ -55,7 +55,7 @@ impl PathEnv {
         let makakoo_home = makakoo_core::platform::makakoo_home();
         Ok(Self {
             home,
-            custom_hosts: load_custom_hosts(&makakoo_home),
+            custom_hosts: custom::load(&makakoo_home),
             makakoo_home,
             xdg_state_home: non_empty_env_path("XDG_STATE_HOME"),
             codex_home: non_empty_env_path("CODEX_HOME"),
@@ -73,7 +73,7 @@ impl PathEnv {
         if same_home {
             Self {
                 home,
-                custom_hosts: load_custom_hosts(&makakoo_home),
+                custom_hosts: custom::load(&makakoo_home),
                 makakoo_home,
                 xdg_state_home: non_empty_env_path("XDG_STATE_HOME"),
                 codex_home: non_empty_env_path("CODEX_HOME"),
@@ -85,7 +85,7 @@ impl PathEnv {
         } else {
             Self {
                 home,
-                custom_hosts: load_custom_hosts(&makakoo_home),
+                custom_hosts: custom::load(&makakoo_home),
                 makakoo_home,
                 xdg_state_home: None,
                 codex_home: None,
@@ -102,7 +102,7 @@ impl PathEnv {
     pub fn isolated(home: PathBuf, makakoo_home: PathBuf) -> Self {
         Self {
             home,
-            custom_hosts: load_custom_hosts(&makakoo_home),
+            custom_hosts: custom::load(&makakoo_home),
             makakoo_home,
             xdg_state_home: None,
             codex_home: None,
@@ -125,16 +125,6 @@ fn non_empty_env_path(key: &str) -> Option<PathBuf> {
 }
 
 /// Supported hosts for confined `--memory-only` operations (Spec 21 §4.1 / CW-4.1).
-// Snapshot the registry once per operation. The ledger keys hosts by lowercase ID.
-fn load_custom_hosts(makakoo_home: &Path) -> Vec<custom::CustomHost> {
-    let mut hosts = custom::load(makakoo_home);
-    for host in &mut hosts {
-        host.name.make_ascii_lowercase();
-    }
-    hosts.retain(|host| !SLOTS.iter().any(|slot| slot.name == host.name));
-    hosts
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MemoryHost<'a> {
     name: &'a str,
@@ -323,6 +313,22 @@ impl<'a> MemoryHost<'a> {
             .is_some_and(Path::is_dir)
     }
 
+    fn custom_slot(&self, real_home: &Path) -> Result<PathBuf> {
+        let rel = Path::new(self.rel_path);
+        let slot = real_home.join(rel);
+        if !custom::is_home_relative(rel)
+            || rel.file_name().is_none()
+            || !canonicalize_existing_prefix(&slot)?.starts_with(real_home)
+        {
+            bail!(
+                "refusing custom bootstrap path {}: expected a relative path inside $HOME",
+                self.rel_path
+            );
+        }
+        // Approve only the registered file, never an arbitrary symlink target.
+        Ok(slot)
+    }
+
     fn own_roots_and_files(
         &self,
         env: &PathEnv,
@@ -416,22 +422,14 @@ impl<'a> MemoryHost<'a> {
                     dirs.push(real_home.join(".config").join("opencode"));
                 }
             }
+            _ if self.custom => exact_files.push(self.custom_slot(real_home)?),
             _ => {
                 let root = self.default_config_dir(env);
                 let root = root
                     .strip_prefix(&env.home)
                     .map(|p| real_home.join(p))
                     .unwrap_or(root);
-                if self.custom {
-                    // A registration authorizes a specific file, not arbitrary
-                    // symlink targets in its parent (which may even be HOME).
-                    let slot = self.default_slot_path(env);
-                    if let Some(name) = slot.file_name() {
-                        exact_files.push(root.join(name));
-                    }
-                } else {
-                    dirs.push(root);
-                }
+                dirs.push(root);
             }
         }
         Ok((dirs, exact_files))
@@ -482,6 +480,15 @@ impl<'a> MemoryHost<'a> {
         }
         let real_home = canonicalize_existing_prefix(&env.home)
             .with_context(|| format!("cannot resolve $HOME {}", env.home.display()))?;
+        if self.custom {
+            self.custom_slot(&real_home)?;
+            if !recorded_real_path.starts_with(&real_home) {
+                bail!(
+                    "refusing custom recorded destination {} outside $HOME",
+                    recorded_real_path.display()
+                );
+            }
+        }
         let (other_host_dirs, other_host_files) = Self::exclusions(env, &real_home, Some(self));
         Ok(ApprovedScope {
             dirs: Vec::new(),
