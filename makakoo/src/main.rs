@@ -34,17 +34,24 @@ mod test_support;
 
 use cli::Cli;
 
-#[tokio::main(flavor = "multi_thread")]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
     // Logs to stderr — stdout is reserved for human-readable command
     // output (tables, JSON). Format + default level controlled by the
     // shared makakoo-core helper; $MAKAKOO_LOG_FORMAT selects compact|
     // pretty|json output.
     makakoo_core::telemetry::init_stderr("warn");
 
-    let cli = Cli::parse();
+    // Search is the hot path. Use the same clap arguments as the full
+    // command tree without constructing hundreds of unrelated subcommands.
+    let command = if std::env::args_os().nth(1).is_some_and(|s| s == "search") {
+        let args = std::iter::once(std::ffi::OsString::from("makakoo search"))
+            .chain(std::env::args_os().skip(2));
+        Some(cli::Commands::Search(cli::SearchArgs::parse_from(args)))
+    } else {
+        Cli::parse().command
+    };
     let ctx = context::CliContext::new()?;
-    let Some(command) = cli.command else {
+    let Some(command) = command else {
         // Bare `makakoo` (no subcommand) — print a friendly first-run
         // banner instead of clap's "subcommand required" error. Adapts
         // its next-step suggestions based on whether `~/.makakoo/` is
@@ -52,7 +59,22 @@ async fn main() -> anyhow::Result<()> {
         commands::default_banner::run(&ctx);
         std::process::exit(0);
     };
-    match commands::dispatch(command, &ctx).await {
+    // Plain FTS is synchronous SQLite work. Skip Tokio entirely on this path.
+    if let cli::Commands::Search(args) = &command {
+        if !args.semantic {
+            finish(commands::search::keyword(&ctx, &args.query, args.limit));
+        }
+    }
+    run(command, ctx)
+}
+
+#[tokio::main(flavor = "multi_thread")]
+async fn run(command: cli::Commands, ctx: context::CliContext) -> anyhow::Result<()> {
+    finish(commands::dispatch(command, &ctx).await)
+}
+
+fn finish(result: anyhow::Result<i32>) -> ! {
+    match result {
         Ok(code) => std::process::exit(code),
         Err(e) => {
             output::print_error(format!("{e:#}"));

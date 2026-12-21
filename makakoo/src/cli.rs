@@ -20,6 +20,19 @@ pub struct Cli {
     pub command: Option<Commands>,
 }
 
+/// Search the Brain with FTS5 (default) or semantic vectors.
+#[derive(Parser, Debug)]
+pub struct SearchArgs {
+    /// Query text (use quotes to group).
+    pub query: String,
+    /// Maximum hits to return.
+    #[arg(short, long, default_value_t = 10)]
+    pub limit: usize,
+    /// Search by meaning instead of keywords. Build vectors with sync --embed first.
+    #[arg(long)]
+    pub semantic: bool,
+}
+
 #[derive(Subcommand, Debug)]
 pub enum Commands {
     /// Run the MCP stdio server (delegates to the `makakoo-mcp` binary).
@@ -29,16 +42,16 @@ pub enum Commands {
         args: Vec<String>,
     },
 
-    /// Full-text search across the Brain.
-    Search {
-        /// Query text (use quotes to group).
-        query: String,
-        /// Maximum hits to return.
-        #[arg(short, long, default_value_t = 10)]
-        limit: usize,
+    /// Install, inspect or remove the offline multilingual embedding model.
+    Embed {
+        #[command(subcommand)]
+        cmd: EmbedCmd,
     },
 
-    /// Ask a question — FTS retrieval fused with LLM synthesis.
+    /// Search the Brain with FTS5 (default) or semantic vectors.
+    Search(SearchArgs),
+
+    /// Ask a question using keyword and available vector hits, then synthesize with the LLM.
     Query {
         /// Natural-language question.
         question: String,
@@ -91,8 +104,8 @@ pub enum Commands {
         /// Re-index every file regardless of stored content_hash.
         #[arg(long)]
         force: bool,
-        /// Also embed any docs that don't have vectors yet (best-effort,
-        /// requires a reachable embedding gateway).
+        /// Also build meaning search vectors (best effort). Use embed install
+        /// for offline embeddings, or configure an embedding gateway.
         #[arg(long)]
         embed: bool,
         /// Skip the auto-memory dir (default: include if present).
@@ -255,8 +268,8 @@ pub enum Commands {
         /// read-only), emits `{schemaVersion, mode, clean, hosts: [...]}` with
         /// exit code 0 when clean and 1 when non-clean. Each host object has
         /// exact documented keys:
-        /// `host` (`codex|claude|gemini|opencode`),
-        /// `status` (`configured|missing|conflict|not-owned|revoked|revoked-block-present|refused|unsupported`),
+        /// `host` (built-in or registered custom CLI ID),
+        /// `status` (`configured|missing|conflict|not-owned|revoked|revoked-block-present|refused`),
         /// `slotPath` (resolved real path of the host's slot file),
         /// `format` (`markdown|opencode-json`),
         /// `entry` (`block:makakoo:infect-memory` or `/instructions[makakoo:memory-instructions]`),
@@ -267,7 +280,7 @@ pub enum Commands {
         /// `persistsAfterDisconnect` (canonicalized paths not erased by `makakoo uninfect --memory-only`),
         /// `legacyBlockPresent` (boolean; `true` when an owned CW-4.1 block/entry exists on disk),
         /// `residualWiring` (array of unmanaged legacy wiring labels),
-        /// and `reason` (explanation string or `null`, e.g. `codex-global-slot-not-loaded`).
+        /// and `reason` (explanation string or `null`).
         ///
         /// On unreadable or malformed ownership state, `--verify --json` always
         /// emits the JSON error envelope `{"error":{"code":"state-unreadable"|"state-malformed"|"env-error","message":"..."}}`
@@ -330,13 +343,19 @@ pub enum Commands {
         /// Combine with `--verify` (and optionally `--json`) for a strictly
         /// read-only status and target-resolution inspection.
         ///
-        /// Bounded to four hosts and their exact slot targets:
-        /// - `codex`: `$HOME/AGENTS.md` (unsupported in v1 per Decision D15: `codex-global-slot-not-loaded`, no write; `uninfect` still removes CW-4.1 blocks)
+        /// Built-in hosts and memory slots (the host configuration directory must exist):
+        /// - `codex`: `$CODEX_HOME/AGENTS.md` (default `$HOME/.codex/AGENTS.md`)
         /// - `claude`: `$HOME/.claude/CLAUDE.md` (or `$CLAUDE_CONFIG_DIR/CLAUDE.md`)
         /// - `gemini`: `$HOME/.gemini/GEMINI.md`
         /// - `opencode`: exact absolute path entry `$MAKAKOO_HOME/bootstrap/memory-instructions.md` in `instructions` inside `OPENCODE_CONFIG` -> `OPENCODE_HOME/opencode.json` -> `$XDG_CONFIG_HOME/opencode/opencode.json` -> `$HOME/.config/opencode/opencode.json`
+        /// - `vibe`: `$HOME/.vibe/instructions.md`
+        /// - `cursor`: `$HOME/.cursor/rules.md`
+        /// - `qwen`: `$HOME/.qwen/QWEN.md`
+        /// - `pi`: `$HOME/.pi/AGENTS.md`
+        /// - `kimi`: the Markdown role in `$HOME/.kimi/agents/makakoo/agent.yaml`
         ///
-        /// Any other `--host` value is refused with exit code 2 before any file is touched.
+        /// Custom hosts use the bootstrap file registered by `makakoo cli add <name>`
+        /// in `$MAKAKOO_HOME/config/cli_hosts.json`. Unknown IDs exit 2 before any writes.
         ///
         /// Consent state lives in `${XDG_STATE_HOME:-$HOME/.local/state}/makakoo/memory-infect.json`
         /// (mode 0600, independent of `MAKAKOO_HOME`). Per-file writes coordinate
@@ -346,8 +365,7 @@ pub enum Commands {
         /// unverifiable locks; never steals on Windows).
         #[arg(long)]
         memory_only: bool,
-        /// Repeatable host ID for `--memory-only` (bounded strictly to: codex,
-        /// claude, gemini, opencode; all other IDs exit 2 before touching files).
+        /// Repeatable or comma-separated built-in or registered custom host ID for `--memory-only`.
         /// Absent hosts and unnamed hosts are never touched.
         #[arg(long = "host", value_name = "ID", value_delimiter = ',')]
         host: Vec<String>,
@@ -385,8 +403,9 @@ pub enum Commands {
         #[arg(long)]
         memory_only: bool,
 
-        /// Repeatable host ID for `--memory-only` (supported: codex, claude,
-        /// gemini, opencode).
+        /// Repeatable or comma-separated host IDs for `--memory-only`: claude, gemini,
+        /// codex, opencode, vibe, cursor, qwen, pi, kimi, or any registered custom CLI.
+        /// Unknown IDs exit 2 before any writes.
         #[arg(long = "host", value_name = "ID", value_delimiter = ',')]
         host: Vec<String>,
     },
@@ -668,6 +687,24 @@ pub struct UpgradeArgs {
     /// manual `makakoo daemon restart` hint is printed instead.
     #[arg(long)]
     pub no_daemon_restart: bool,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum EmbedCmd {
+    /// Download and verify multilingual E5 small int8 and its tokenizer.
+    Install {
+        /// Emit progress as newline-delimited JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify the local bundle and report its size and vector dimension.
+    Status {
+        /// Emit one JSON object.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove the downloaded model and tokenizer, but keep the Brain index.
+    Remove,
 }
 
 /// `makakoo docs <subcommand>`.
@@ -2200,7 +2237,7 @@ mod tests {
     fn parse_search_basic() {
         let cli = Cli::try_parse_from(["makakoo", "search", "harvey"]).unwrap();
         match cli.command.unwrap() {
-            Commands::Search { query, limit } => {
+            Commands::Search(SearchArgs { query, limit, .. }) => {
                 assert_eq!(query, "harvey");
                 assert_eq!(limit, 10);
             }
@@ -2211,7 +2248,7 @@ mod tests {
     #[test]
     fn parse_search_with_limit() {
         let cli = Cli::try_parse_from(["makakoo", "search", "--limit", "5", "tytus"]).unwrap();
-        if let Commands::Search { query, limit } = cli.command.unwrap() {
+        if let Commands::Search(SearchArgs { query, limit, .. }) = cli.command.unwrap() {
             assert_eq!(query, "tytus");
             assert_eq!(limit, 5);
         } else {

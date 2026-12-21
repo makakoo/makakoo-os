@@ -283,13 +283,6 @@ pub async fn dispatch(args: InfectArgs) -> Result<i32> {
             );
             return Ok(2);
         }
-        let hosts = match memory::parse_hosts(&args.host) {
-            Ok(h) => h,
-            Err(e) => {
-                eprintln!("error: {e}");
-                return Ok(2);
-            }
-        };
         let env = match memory::safe_fs::PathEnv::from_process_env() {
             Ok(e) => e,
             Err(err) => {
@@ -300,6 +293,13 @@ pub async fn dispatch(args: InfectArgs) -> Result<i32> {
                 } else {
                     eprintln!("error: {err:#}");
                 }
+                return Ok(2);
+            }
+        };
+        let hosts = match memory::parse_hosts(&env, &args.host) {
+            Ok(h) => h,
+            Err(e) => {
+                eprintln!("error: {e}");
                 return Ok(2);
             }
         };
@@ -1140,14 +1140,14 @@ pub async fn dispatch_uninfect(
             eprintln!("error: --memory-only uses --host, not --target.");
             return Ok(2);
         }
-        let hosts = match memory::parse_hosts(&host) {
+        let env = memory::safe_fs::PathEnv::from_process_env()?;
+        let hosts = match memory::parse_hosts(&env, &host) {
             Ok(h) => h,
             Err(e) => {
                 eprintln!("error: {e}");
                 return Ok(2);
             }
         };
-        let env = memory::safe_fs::PathEnv::from_process_env()?;
         let report = memory::uninfect_memory_only(&env, &hosts, dry_run)?;
         print!("{}", report.human_summary());
         return Ok(if report.has_failures() { 1 } else { 0 });

@@ -245,6 +245,8 @@ fn memory_only_claude_touches_only_claude_slot_and_leaves_everything_else_byte_i
 #[test]
 fn absent_host_is_never_created() {
     let sb = TestSandbox::new();
+    sb.install_fake_binary("claude");
+    sb.install_fake_binary("opencode");
     // Neither config dirs nor binaries exist for any v1 supported host.
     let out = sb.run(&[
         "infect",
@@ -798,7 +800,7 @@ fn verify_is_strictly_read_only_and_reports_all_four_statuses() {
     fs::create_dir_all(sb.home.join(".gemini")).unwrap();
     fs::create_dir_all(sb.home.join(".config/opencode")).unwrap();
 
-    // codex -> unsupported (Decision D15)
+    // codex -> missing
     // claude -> conflict (owned then edited by user)
     assert_ok(&sb.run(&["infect", "--memory-only", "--host", "claude"]));
     let claude_md = sb.home.join(".claude/CLAUDE.md");
@@ -854,10 +856,7 @@ fn verify_is_strictly_read_only_and_reports_all_four_statuses() {
             )
         })
         .collect();
-    assert_eq!(
-        statuses.get("codex").map(String::as_str),
-        Some("unsupported")
-    );
+    assert_eq!(statuses.get("codex").map(String::as_str), Some("missing"));
     assert_eq!(statuses.get("claude").map(String::as_str), Some("conflict"));
     assert_eq!(
         statuses.get("gemini").map(String::as_str),
@@ -906,8 +905,8 @@ fn built_memory_pointers_contain_no_hardcoded_user_path_when_rooted_in_tmp() {
     // pointer is rooted in this sandbox.
     let sb = TestSandbox::new();
     let sandbox_memory = sb.makakoo_home.to_string_lossy().into_owned();
-    sb.install_fake_binary("claude");
-    sb.install_fake_binary("opencode");
+    fs::create_dir_all(sb.home.join(".claude")).unwrap();
+    fs::create_dir_all(sb.home.join(".config/opencode")).unwrap();
 
     assert_ok(&sb.run(&[
         "infect",
@@ -1047,8 +1046,7 @@ fn codex_p1_1_confinement_blocks_shared_symlink_and_regular_file_dotdir_is_absen
     let claude_md = sb.home.join(".claude/CLAUDE.md");
     fs::write(&claude_md, "# Claude private\n").unwrap();
 
-    // Case 1: ~/AGENTS.md -> ~/.claude/CLAUDE.md must be refused for BOTH codex (unsupported)
-    // and claude (shared destination, Triage #5), leaving Claude untouched.
+    // Case 1: ~/AGENTS.md -> ~/.claude/CLAUDE.md must be refused for claude (shared destination, Triage #5), leaving Claude untouched.
     fs::create_dir_all(sb.home.join(".codex")).unwrap();
     std::os::unix::fs::symlink(&claude_md, sb.home.join("AGENTS.md")).unwrap();
     let out = sb.run(&["infect", "--memory-only", "--host", "claude"]);
@@ -1075,7 +1073,7 @@ fn codex_p1_4_scoped_codex_legacy_block_then_global_then_scoped_undo_reports_res
     fs::create_dir_all(sb.home.join(".codex")).unwrap();
     fs::write(sb.home.join(".codex/config.toml"), "model = \"gpt-5\"\n").unwrap();
 
-    // 1. Seed a previously owned CW-4.1 Codex block + ledger row (since D15 gates off new Codex infect).
+    // 1. Seed a previously owned CW-4.1 Codex block + ledger row in ~/AGENTS.md.
     let agents_md = sb.home.join("AGENTS.md");
     let cw41_block = "<!-- makakoo:infect-memory START v1 -->\n**Makakoo Shared Memory.** CW-4.1 legacy block.\n<!-- makakoo:infect-memory END -->";
     let file_content = format!("{cw41_block}\n");
@@ -1161,7 +1159,7 @@ fn codex_p1_4_scoped_codex_legacy_block_then_global_then_scoped_undo_reports_res
         "codex",
     ]);
     let v_json: Value = serde_json::from_slice(&v_out.stdout).unwrap();
-    assert_eq!(v_json["hosts"][0]["status"], "unsupported");
+    assert_eq!(v_json["hosts"][0]["status"], "revoked");
     assert_eq!(v_json["hosts"][0]["legacyBlockPresent"], false);
     let wiring: Vec<&str> = v_json["hosts"][0]["residualWiring"]
         .as_array()

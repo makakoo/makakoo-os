@@ -4,6 +4,13 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = ["local-embeddings"]
+local-embeddings = ["dep:cc", "dep:ort", "dep:tokenizers"]
+
+[build-dependencies]
+cc = { version = "1.2", optional = true }
+
 [dependencies]
 tokio.workspace = true
 serde.workspace = true
@@ -56,6 +63,12 @@ libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
+
+[target.'cfg(all(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")), any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
+# rc.10 ships matching static ONNX Runtime 1.22.0 CPU archives for all four
+# targets, including Intel Macs. Do not enable load-dynamic or copy-dylibs.
+ort = { version = "=2.0.0-rc.10", optional = true, default-features = false, features = ["std", "download-binaries"] }
+tokenizers = { version = "=0.22.2", optional = true, default-features = false, features = ["fancy-regex"] }
 
 [dev-dependencies]
 wiremock = "0.6"

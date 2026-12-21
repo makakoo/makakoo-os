@@ -1,4 +1,4 @@
-//! CLI slot definitions — the 7 global config files that the infect system
+//! CLI slot definitions — the global config files that the infect system
 //! writes the Makakoo bootstrap block into.
 //!
 //! Paths mirror `core/orchestration/infect_global.py` exactly so the Rust
@@ -74,9 +74,6 @@ pub const MEMORY_OPENCODE_BLOCK_ID: &str = "/instructions[makakoo:memory-instruc
 /// Ledger entry key for the owned generated OpenCode instruction file at
 /// `$MAKAKOO_HOME/bootstrap/memory-instructions.md`.
 pub const MEMORY_INSTRUCTIONS_FILE_BLOCK_ID: &str = "file:makakoo:memory-instructions";
-
-/// Reason code emitted for Codex under Decision D15 (Codex memory is out of v1).
-pub const CODEX_UNSUPPORTED_REASON: &str = "codex-global-slot-not-loaded";
 
 /// Expand a leading `~/` (and `~\` on Windows) against an explicit `home`
 /// directory without reading process-global environment variables.
@@ -168,38 +165,35 @@ impl CliSlot {
     }
 }
 
-/// Canonical 8-slot list (v0.2 B.1: pi added 2026-04-21). Verified against
-/// `plugins-core/lib-harvey-core/src/core/orchestration/infect_global.py::SLOTS`.
+pub const CLAUDE_SLOT: CliSlot = CliSlot {
+    name: "claude",
+    rel_path: ".claude/CLAUDE.md",
+    format: SlotFormat::Markdown,
+};
+pub const GEMINI_SLOT: CliSlot = CliSlot {
+    name: "gemini",
+    rel_path: ".gemini/GEMINI.md",
+    format: SlotFormat::Markdown,
+};
+// Full infect points config.toml at ~/AGENTS.md. Memory-only uses the native
+// CODEX_HOME slot instead, without changing config.toml.
+pub const CODEX_SLOT: CliSlot = CliSlot {
+    name: "codex",
+    rel_path: "AGENTS.md",
+    format: SlotFormat::Markdown,
+};
+pub const OPENCODE_SLOT: CliSlot = CliSlot {
+    name: "opencode",
+    rel_path: ".config/opencode/opencode.json",
+    format: SlotFormat::OpencodeJson,
+};
+
+/// The built-in host registry used by global and memory-only infect.
 pub const SLOTS: &[CliSlot] = &[
-    CliSlot {
-        name: "claude",
-        rel_path: ".claude/CLAUDE.md",
-        format: SlotFormat::Markdown,
-    },
-    CliSlot {
-        name: "gemini",
-        rel_path: ".gemini/GEMINI.md",
-        format: SlotFormat::Markdown,
-    },
-    // Codex: modern Codex CLI walks up from cwd looking for AGENTS.md
-    // files at "/", in "~", and in git repos (its own docs verbatim). It
-    // does NOT read `.codex/instructions.md` unless `model_instructions_file`
-    // is explicitly set in `~/.codex/config.toml` — which we do not require
-    // users to configure. So the codex slot is the home-level `~/AGENTS.md`.
-    // The infect writer upserts a marker-bracketed block, so any pre-existing
-    // ~/AGENTS.md content (e.g. tytus instructions) is preserved alongside.
-    // Bug fixed 2026-04-25 — codex previously wrote to .codex/instructions.md
-    // and Codex never picked it up: identity stayed "Codex", not "Harvey".
-    CliSlot {
-        name: "codex",
-        rel_path: "AGENTS.md",
-        format: SlotFormat::Markdown,
-    },
-    CliSlot {
-        name: "opencode",
-        rel_path: ".config/opencode/opencode.json",
-        format: SlotFormat::OpencodeJson,
-    },
+    CLAUDE_SLOT,
+    GEMINI_SLOT,
+    CODEX_SLOT,
+    OPENCODE_SLOT,
     CliSlot {
         name: "vibe",
         rel_path: ".vibe/instructions.md",

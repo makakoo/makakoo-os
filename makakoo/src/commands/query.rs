@@ -1,4 +1,4 @@
-//! `makakoo query` — FTS retrieval + memory-stack injection + LLM synthesis.
+//! `makakoo query` — hybrid retrieval + memory-stack injection + LLM synthesis.
 
 use std::sync::Arc;
 
@@ -31,7 +31,15 @@ pub async fn run(
         println!("=== Answer ===");
     }
 
-    let hits = store.search(question, top_k)?;
+    let hits = makakoo_core::superbrain::vector_model::search_brain_hybrid(
+        &store,
+        Some(&ctx.embeddings()),
+        Some(&ctx.bulk_embeddings()),
+        &ctx.brain_rebuild(),
+        question,
+        top_k,
+    )
+    .await?;
     if hits.is_empty() && memory_block.is_empty() {
         output::print_warn("no Brain context matched — answering without retrieval");
     }

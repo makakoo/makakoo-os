@@ -16,6 +16,7 @@ shell dotfiles.
 | Flag | Meaning |
 |---|---|
 | *(none)* | Write bootstrap block + MCP registration to all detected CLIs. |
+| `--memory-only --host <id>` | Share memory with the named CLI only, without persona, MCP, or hook changes. Repeat `--host` or use a comma-separated list. |
 | `--global` | Explicit form of the default mode. |
 | `--mcp` | Write only the MCP server registration; skip the bootstrap markdown. |
 | `--verify` | Audit without writing. Exit code 1 when any drift is detected (CI-safe). |
@@ -28,6 +29,44 @@ shell dotfiles.
 | `--dir <path>` | Target directory for `--local` (defaults to cwd, walks up to find `.git/`). |
 | `--detect-installed-only` | With `--local`: only write derivatives for CLIs that have a `~/.<cli>/` dotdir. |
 | `--ignore-derivatives` | With `--local`: upsert a `.gitignore` block listing the six derivative paths. |
+
+## Share memory without installing the full bootstrap
+
+Preview the selected slots, install the memory pointers, and verify again:
+
+```sh
+makakoo infect --memory-only --host codex,kimi --verify --json
+makakoo infect --memory-only --host codex,kimi
+makakoo infect --memory-only --host codex,kimi --verify --json
+```
+
+| Host ID | Memory slot |
+|---|---|
+| `claude` | `$CLAUDE_CONFIG_DIR/CLAUDE.md` or `~/.claude/CLAUDE.md` |
+| `gemini` | `~/.gemini/GEMINI.md` |
+| `codex` | `$CODEX_HOME/AGENTS.md` or `~/.codex/AGENTS.md` |
+| `opencode` | `$OPENCODE_CONFIG`, `$OPENCODE_HOME/opencode.json`, `$XDG_CONFIG_HOME/opencode/opencode.json`, or `~/.config/opencode/opencode.json`, in that order |
+| `vibe` | `~/.vibe/instructions.md` |
+| `cursor` | `~/.cursor/rules.md` |
+| `qwen` | `~/.qwen/QWEN.md` |
+| `pi` | `~/.pi/AGENTS.md` |
+| `kimi` | `~/.kimi/agents/makakoo/agent.yaml`, inside `agent.system_prompt_args.ROLE_ADDITIONAL` |
+| Any registered custom ID | The Markdown bootstrap file registered with `makakoo cli add <name>` in `$MAKAKOO_HOME/config/cli_hosts.json`. Use `makakoo cli list` to see these registrations. |
+
+The host configuration directory must already exist. For Kimi, Makakoo can create
+its own agent under an existing `~/.kimi`. Codex memory-only mode does not modify
+`~/AGENTS.md` or `config.toml`. Markdown slots, including Kimi's role, use
+`block:makakoo:infect-memory`. OpenCode uses an `instructions` entry pointing to
+`$MAKAKOO_HOME/bootstrap/memory-instructions.md`.
+
+`--verify --json` is read-only. The response has `schemaVersion`, `mode`, `clean`,
+and `hosts`. Each requested host appears once, in request order, with these keys:
+`host` (a built-in or custom ID), `status`, `slotPath`, `format` (`markdown` or
+`opencode-json`), `entry`, `instructionFile`, `upToDate`, `memoryPaths`,
+`installedMemoryPaths`, `persistsAfterDisconnect`, `legacyBlockPresent`,
+`residualWiring`, and `reason`. Verification exits 0 if all pointers are current
+and 1 otherwise. Unknown IDs reject the entire request with exit 2 before any
+writes. Use [memory-only uninfect](makakoo-uninfect.md) to disconnect.
 
 ## Key use patterns
 

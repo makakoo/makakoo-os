@@ -17,10 +17,25 @@ The MCP server registration is not automatically removed — use
 | Flag | Meaning |
 |---|---|
 | *(none)* | Remove from all detected CLI hosts. |
+| `--memory-only --host <id>` | Revoke memory sharing and undo only the owned memory pointer for each named built-in or registered custom host. |
 | `--target <list>` | Restrict to a comma-separated subset: `claude,gemini,codex,opencode,vibe,qwen,cursor`. |
 | `--dry-run` | Preview what would be removed without touching any files. |
 
 ## Key use patterns
+
+### Disconnect shared memory
+
+```sh
+makakoo uninfect --memory-only --host codex,kimi
+```
+
+Use any [memory host ID](makakoo-infect.md#share-memory-without-installing-the-full-bootstrap),
+including a custom CLI registered with `makakoo cli add`. Disconnect a custom
+host before removing its registration. An unknown ID rejects the entire request
+with exit 2 before any writes. Revocation does not erase your saved memory.
+The ownership ledger protects user edits and also lets Makakoo remove previously
+owned pointers after an environment override changes. Use an explicit
+`infect --memory-only --host <id>` to opt in again.
 
 ### Preview before removing
 

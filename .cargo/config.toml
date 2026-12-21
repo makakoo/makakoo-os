@@ -1,0 +1,4 @@
+[env]
+# ort-sys probes pkg-config before checking download-binaries. A system
+# installation (for example Homebrew) can otherwise silently link a dylib.
+LIBONNXRUNTIME_NO_PKG_CONFIG = { value = "1", force = true }
