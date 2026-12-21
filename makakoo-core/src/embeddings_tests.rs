@@ -395,11 +395,9 @@ async fn local_selection_and_probing_are_lazy_and_overrides_keep_the_gateway() {
         })
     };
     assert!(!select(false, true, "", "").is_local());
-    std::fs::create_dir_all(&dir).unwrap();
-    // Deliberately invalid: opening the model here would make the probe fail.
-    for name in ["model.onnx", "tokenizer.json"] {
-        std::fs::write(dir.join(name), "placeholder").unwrap();
-    }
+    // The verified fixture is not an ONNX model: opening it here would fail.
+    install::download_fixture(home.path()).await;
+    assert!(install::present(&dir));
     for bulk in [true, false] {
         let local = select(bulk, true, "MAKAKOO_EMBED_MODEL", "  ");
         assert!(local.is_local());
@@ -421,4 +419,63 @@ async fn local_selection_and_probing_are_lazy_and_overrides_keep_the_gateway() {
             assert!(!select(bulk, true, key, "explicit").is_local());
         }
     }
+}
+
+#[tokio::test]
+async fn corrupted_bundle_keeps_gateway_vectors_ready() {
+    let home = tempfile::tempdir().unwrap();
+    let select = |bulk| EmbeddingClient::select(bulk, true, home.path(), |_| None);
+    let store = crate::superbrain::SuperbrainStore::open(&home.path().join("brain.db")).unwrap();
+    let gateway = select(true);
+    store
+        .set_vectors_ready("gateway", 2, gateway.model(), None)
+        .unwrap();
+    install::download_fixture(home.path()).await;
+    assert!(select(true).is_local());
+
+    // Keep the size unchanged and force a different mtime even on coarse filesystems.
+    let path = install::directory(home.path()).join("model.onnx");
+    let modified = path.metadata().unwrap().modified().unwrap();
+    let mut file = std::fs::File::create(path).unwrap();
+    std::io::Write::write_all(&mut file, b"bad").unwrap();
+    file.set_modified(modified + std::time::Duration::from_secs(5))
+        .unwrap();
+    assert!(!select(false).is_local());
+    let bulk = select(true);
+    assert!(!bulk.is_local());
+    store.vector_status_for_sync(&bulk).unwrap();
+    assert!(store.is_vectors_ready().unwrap());
+}
+
+#[tokio::test]
+async fn sync_reports_and_caches_local_load_failure() {
+    if !inference::SUPPORTED {
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    install::download_fixture(home.path()).await;
+    let bulk = Arc::new(EmbeddingClient::select(true, true, home.path(), |_| None));
+    let store =
+        Arc::new(crate::superbrain::SuperbrainStore::open(&home.path().join("brain.db")).unwrap());
+    store
+        .set_vectors_ready(install::MODEL, install::DIM, install::MODEL, None)
+        .unwrap();
+    for id in ["one.md", "two.md"] {
+        store
+            .write_document(id, "document", "page", json!([]))
+            .unwrap();
+    }
+    // Corruption after selection must fail the pass, even after single-document retries.
+    let path = install::directory(home.path()).join("model.onnx");
+    std::fs::write(&path, "corrupt").unwrap();
+    let err = crate::superbrain::vector_model::embed_pending_brain(store, bulk.clone(), None, 2)
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("SHA-256 mismatch: model.onnx"),
+        "{err}"
+    );
+    std::fs::remove_file(path).unwrap();
+    let retry = bulk.embed("retry").await.unwrap_err();
+    assert_eq!(retry.to_string(), err.to_string());
 }

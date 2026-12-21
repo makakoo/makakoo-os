@@ -156,7 +156,7 @@ fn add(
     force: bool,
     no_mcp: bool,
 ) -> Result<i32> {
-    let name = name.trim().to_string();
+    let name = name.trim().to_ascii_lowercase();
     if name.is_empty() {
         return Err(anyhow!("host name must not be empty"));
     }
@@ -170,6 +170,11 @@ fn add(
     let preset = from.as_deref().map(preset_for).transpose()?;
 
     let config_dir = config_dir.unwrap_or_else(|| format!(".{name}"));
+    if !custom::is_home_relative(Path::new(&config_dir)) {
+        return Err(anyhow!(
+            "--config-dir must be relative to $HOME and cannot contain '..'"
+        ));
+    }
     let home = dirs::home_dir().ok_or_else(|| anyhow!("no $HOME"))?;
     let cfg_abs = home.join(&config_dir);
 

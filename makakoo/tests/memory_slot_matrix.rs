@@ -467,6 +467,69 @@ fn registry_sandbox() -> Sandbox {
 }
 
 #[test]
+fn cli_add_rejects_absolute_and_parent_config_dirs() {
+    let sb = Sandbox::new();
+    for dir in [sb.outside.to_str().unwrap(), ".config/../outside"] {
+        let out = sb.run(&["cli", "add", "agy", "--config-dir", dir, "--force"]);
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("--config-dir must be relative"));
+    }
+    assert!(!sb.makakoo_home.join("config/cli_hosts.json").exists());
+}
+
+#[test]
+fn memory_refuses_escaping_custom_slots_per_host() {
+    let sb = registry_sandbox();
+    let outside = sb.outside.join("GUIDE.md");
+    fs::write(&outside, "unchanged").unwrap();
+    std::os::unix::fs::symlink(&sb.outside, sb.home.join(".link")).unwrap();
+    let registry = serde_json::json!({"hosts": [
+        {"name": "absolute", "bootstrap_path": outside},
+        {"name": "parent", "bootstrap_path": "../outside/GUIDE.md"},
+        {"name": "linked", "bootstrap_path": ".link/GUIDE.md"}
+    ]});
+    fs::write(
+        sb.makakoo_home.join("config/cli_hosts.json"),
+        registry.to_string(),
+    )
+    .unwrap();
+
+    for cmd in ["infect", "uninfect"] {
+        let out = sb.run(&[cmd, "--memory-only", "--host", "absolute,parent,linked"]);
+        let report = String::from_utf8_lossy(&out.stdout);
+        assert!(!out.status.success(), "{report}");
+        assert_eq!(
+            report.matches("refusing custom bootstrap path").count(),
+            3,
+            "{report}"
+        );
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "unchanged");
+    }
+}
+
+#[test]
+fn custom_registry_normalizes_before_filtering_and_deduplication() {
+    let sb = registry_sandbox();
+    let registry = serde_json::json!({"hosts": [
+        {"name": "  Claude ", "bootstrap_path": ".bad/CLAUDE.md"},
+        {"name": "  AgY ", "bootstrap_path": ".first/GUIDE.md"},
+        {"name": "AGY", "bootstrap_path": ".second/GUIDE.md"},
+        {"name": " ", "bootstrap_path": ".bad/EMPTY.md"}
+    ]});
+    fs::write(
+        sb.makakoo_home.join("config/cli_hosts.json"),
+        registry.to_string(),
+    )
+    .unwrap();
+    let list: Value =
+        serde_json::from_str(&assert_ok(&sb.run(&["cli", "list", "--json"]))).unwrap();
+    assert_eq!(
+        list,
+        serde_json::json!([{"name":"agy","bootstrap_path":".first/GUIDE.md"}])
+    );
+}
+
+#[test]
 fn memory_registry_absence_and_read_only_preview() {
     let sb = registry_sandbox();
     let ids: Vec<_> = MEMORY_SLOTS.iter().map(|(id, _)| *id).collect();

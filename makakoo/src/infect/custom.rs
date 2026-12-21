@@ -19,7 +19,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
@@ -113,6 +113,13 @@ pub fn registry_path(makakoo_home: &Path) -> PathBuf {
     makakoo_home.join(REGISTRY_REL)
 }
 
+pub fn is_home_relative(path: &Path) -> bool {
+    !path.as_os_str().is_empty()
+        && path
+            .components()
+            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+}
+
 /// Load registered custom hosts, dropping any that collide with a
 /// built-in slot name or have an empty name. Never panics: a missing or
 /// malformed registry yields an empty list so infect keeps working.
@@ -121,20 +128,17 @@ pub fn load(makakoo_home: &Path) -> Vec<CustomHost> {
         Ok(b) => b,
         Err(_) => return Vec::new(),
     };
-    let reg: Registry = match serde_json::from_str(&body) {
+    let mut reg: Registry = match serde_json::from_str(&body) {
         Ok(r) => r,
         Err(_) => return Vec::new(),
     };
     let builtin: HashSet<&str> = SLOTS.iter().map(|s| s.name).collect();
     let mut seen: HashSet<String> = HashSet::new();
+    reg.hosts.retain_mut(|h| {
+        h.name = h.name.trim().to_ascii_lowercase();
+        !h.name.is_empty() && !builtin.contains(h.name.as_str()) && seen.insert(h.name.clone())
+    });
     reg.hosts
-        .into_iter()
-        .filter(|h| {
-            !h.name.trim().is_empty()
-                && !builtin.contains(h.name.as_str())
-                && seen.insert(h.name.clone())
-        })
-        .collect()
 }
 
 /// Persist the full host list atomically. Used by `makakoo cli add/remove`.
