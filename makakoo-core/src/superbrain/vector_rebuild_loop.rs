@@ -355,8 +355,8 @@ impl SuperbrainStore {
     ///
     /// When a multi-document chunk request fails, that chunk is retried one
     /// document at a time so one bad document never blocks its neighbours; the
-    /// failing document alone is skipped and logged once per tick. If no
-    /// document succeeds, surface the first error to the caller.
+    /// failing document alone is skipped and logged once per tick. If the
+    /// local model writes nothing, surface the first error to the caller.
     pub async fn sync_vectors_with_embedder(
         &self,
         embedder: &EmbeddingClient,
@@ -431,7 +431,9 @@ impl SuperbrainStore {
                 }
             }
         }
-        if written == 0 {
+        // A gateway may refuse single documents; those are skipped. The local
+        // model either loads or fails for every document, so report that.
+        if written == 0 && embedder.is_local() {
             if let Some(error) = first_failure {
                 return Err(error);
             }

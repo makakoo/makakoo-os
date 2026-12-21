@@ -312,6 +312,10 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_install_keeps_verified_winner() {
+        if !SUPPORTED {
+            // Windows ships gateway-only: install() refuses before publishing.
+            return;
+        }
         let home = tempfile::tempdir().unwrap();
         let dir = directory(home.path());
         // A competing download has published between the initial check and rename.
@@ -325,6 +329,10 @@ mod tests {
 
     #[tokio::test]
     async fn install_replaces_partial_and_corrupt_bundles() {
+        if !SUPPORTED {
+            // Windows ships gateway-only: install() refuses before publishing.
+            return;
+        }
         let home = tempfile::tempdir().unwrap();
         let dir = directory(home.path());
         fs::create_dir_all(&dir).unwrap();

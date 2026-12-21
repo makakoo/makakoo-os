@@ -387,6 +387,10 @@ async fn embed_batch_errors_when_model_changes_across_split_requests() {
 
 #[tokio::test]
 async fn local_selection_and_probing_are_lazy_and_overrides_keep_the_gateway() {
+    if !inference::SUPPORTED {
+        // Windows ships gateway-only: install() refuses before publishing.
+        return;
+    }
     let home = tempfile::tempdir().unwrap();
     let dir = install::directory(home.path());
     let select = |bulk, supported, key: &str, value: &str| {
@@ -423,6 +427,10 @@ async fn local_selection_and_probing_are_lazy_and_overrides_keep_the_gateway() {
 
 #[tokio::test]
 async fn corrupted_bundle_keeps_gateway_vectors_ready() {
+    if !inference::SUPPORTED {
+        // Windows ships gateway-only: install() refuses before publishing.
+        return;
+    }
     let home = tempfile::tempdir().unwrap();
     let select = |bulk| EmbeddingClient::select(bulk, true, home.path(), |_| None);
     let store = crate::superbrain::SuperbrainStore::open(&home.path().join("brain.db")).unwrap();
