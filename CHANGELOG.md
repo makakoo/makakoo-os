@@ -8,6 +8,11 @@ Entries are added on every tagged release. The GitHub Release workflow at
 via `generate_release_notes: true` — this file is the curated long-form
 complement, focused on user-visible changes and migration notes.
 
+## [0.5.3] - 2026-12-21
+
+### Fixed
+- Linux release builds compile C with clang 18 inside the Ubuntu 20.04 container. GCC 9 there lacks the AVX-512 intrinsics the vector index's SIMD kernels need, so v0.5.2 never published. v0.5.3 ships everything listed under 0.5.2.
+
 ## [0.5.2] - 2026-12-21
 
 ### Added
