@@ -8,7 +8,16 @@ Entries are added on every tagged release. The GitHub Release workflow at
 via `generate_release_notes: true` — this file is the curated long-form
 complement, focused on user-visible changes and migration notes.
 
-## [Unreleased]
+## [0.5.2] - 2026-12-21
+
+### Added
+
+- Memory-only install, verification, and undo now support all nine built-in CLIs and registered custom hosts. Codex uses `$CODEX_HOME/AGENTS.md` (default `~/.codex/AGENTS.md`), and missing host configuration directories are skipped.
+- Install multilingual E5 small int8 with `makakoo embed install` for on-device meaning search on macOS and Linux. The CPU runtime is statically linked, so only the model and tokenizer are downloaded. Run `sync --embed` and `search --semantic` to search offline. Plain `search` remains keyword-only. Query retrieval and MCP Brain search can also use local vectors.
+
+### Fixed
+- Editing a note invalidates its old embedding so `sync --embed` indexes the new text. Reindexing unchanged text preserves the vector.
+- Custom hosts can only write their bootstrap file inside `$HOME`; names are trimmed, lowercased and deduplicated. Two `embed install` runs at once keep one verified model, a broken model folder is replaced, and `sync --embed` reports a model that fails to load instead of exiting 0 with no vectors.
 
 ### Docs
 - The troubleshooting index (`docs/troubleshooting/symptoms.md`) now covers every error `makakoo infect --memory-only` and `makakoo uninfect --memory-only` can print, with what to do for each, so the docs check on `main` is green again.

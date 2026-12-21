@@ -15,6 +15,7 @@ For an interpreted, synthesized answer use
 |---|---|---|
 | `<QUERY>` | *(required)* | Query text. Use quotes to group phrases. FTS5 operators `AND`, `OR`, `NOT`, and `"..."` phrases are all supported. |
 | `-l` / `--limit <N>` | `10` | Maximum hits to return. |
+| `--semantic` | off | Use vector similarity instead of FTS5. Run [`makakoo embed install`](makakoo-embed.md) and `makakoo sync --embed` first for offline search. |
 
 ## Key use patterns
 

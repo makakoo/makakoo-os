@@ -4,6 +4,15 @@ Every error string the `makakoo` binary (or one of its Rust subsystems) can emit
 
 Search this page (`Ctrl+F` / `⌘+F`) for the exact wording you saw. If your symptom isn't here, the tree's **categories** are still organized by observable symptom and usually have a hit.
 
+## Local embeddings
+
+- **`local embeddings are unavailable in this build`** — Use a macOS or glibc Linux x86-64/ARM64 build with the default features, or configure the HTTP embedding gateway.
+- **`invalid local embedding file: <file>`**, **`local embedding SHA-256 mismatch: <file>`** or **`local embedding download exceeds size limit`** — Check for empty or damaged files, proxy errors and disk errors. Run `makakoo embed install` over a trusted connection to replace a damaged bundle. Restart MCP after a load failure. For an older installation without a verification stamp, run `makakoo embed status` to verify the files and create the stamp.
+- **`expected a local embedding model directory`** — Check that `$MAKAKOO_HOME/models/multilingual-e5-small-int8` is a directory rather than a file or symlink. Move any unrelated files elsewhere before retrying.
+- **`local embedding inference failed: <error>`** (including **`missing last_hidden_state`**, **`unexpected hidden state dimensions`**, **`invalid tensor shape`** or **`invalid vector norm`**) — Check that `makakoo embed status --json` reports a verified bundle. Reinstall if needed, restart MCP and run `makakoo sync --embed`.
+- **`missing CPU runtime`** or **`std::vector<const OrtEpDevice*>::front()`** on the first document — Replace the old CLI and MCP server with builds that include the statically linked CPU runtime. Restart MCP and rerun `makakoo sync --embed`. You do not need to install Python or enable library loading in the model directory.
+- **`vector search failed; using keyword results`** — Retrieval fell back to FTS5. Check the [embedding backend](../user-manual/makakoo-embed.md), then run `makakoo search --semantic "test"` for the underlying error.
+
 ## Agent runtime release diagnostics
 
 - **`DSH V1 exposes the authenticated runtime API; declared channel ingress still requires the Makakoo/Flue channel-adapter slice.`** — The spec contains a channel declaration, but the default DSH runtime does not start that listener. Use `makakoo agent prompt` or a supported trusted adapter.
@@ -317,12 +326,15 @@ These are less common subsystem errors, but they are still searchable here so th
 
 ## Memory-only infect and uninfect (`--memory-only`)
 
+- **`--config-dir must be relative to $HOME and cannot contain '..'`** — Pass a directory such as `.config/my-cli` without a leading slash or parent components. `--force` does not bypass this check.
+- **`refusing custom bootstrap path <path>: expected a relative path inside $HOME`** / **`refusing custom recorded destination <path> outside $HOME`** — Check the host in `$MAKAKOO_HOME/config/cli_hosts.json`. Register a relative bootstrap file under your home directory and check where symlinks point. Review any previously recorded external file manually.
+
 `makakoo infect --memory-only --host <id>` writes only the shared-memory pointer block into one AI CLI's instructions file, and `makakoo uninfect --memory-only --host <id>` revokes it and undoes that block byte for byte. Consent and interrupted writes are recorded in `${XDG_STATE_HOME:-$HOME/.local/state}/makakoo/memory-infect.json`; each target file is guarded by a lock in `${XDG_STATE_HOME:-$HOME/.local/state}/agent-config-locks/<sha256(realpath)>.lock`. Every refusal below stops before the target file is changed. To see what Makakoo resolved for a host without writing anything, run `makakoo infect --memory-only --verify --host <id> --json`.
 
 ### Command line
 
-- **`--memory-only requires at least one --host <id> (supported: codex, claude, gemini, opencode)`** / **`unsupported --host '<id>' for --memory-only (supported: codex, claude, gemini, opencode)`** - Memory-only mode covers exactly these four hosts and refuses before touching any file. Name one or more of them, for example `--host claude,opencode`.
-- **`unsupported format for memory-only undo`** - The ledger names a host whose config format (Kimi YAML) has no memory-only undo. Remove the `makakoo:infect-memory` block from that file by hand.
+- **`--memory-only requires at least one --host <id> (use a built-in or registered host from makakoo cli list)`** / **`unsupported --host '<id>' for --memory-only (use a built-in or registered host from makakoo cli list)`** - Name one or more hosts, for example `--host codex,kimi`. Use `makakoo infect --help` for the nine built-ins and `makakoo cli list` for registered hosts. Register another CLI with `makakoo cli add <name>`. An unknown ID rejects the entire request with exit 2 before any writes.
+- **`invalid kimi YAML: <error>`** / **`cannot safely edit Kimi ROLE_ADDITIONAL in this YAML layout`** - Check `~/.kimi/agents/makakoo/agent.yaml`. Use YAML block mappings for `agent` and `system_prompt_args` and a literal block (`ROLE_ADDITIONAL: |-` followed by indented text) for any existing role. Keep the memory markers inside the role. Preview again before making changes.
 
 ### Target paths and environment variables
 

@@ -7,8 +7,12 @@ edition.workspace = true
 name = "makakoo"
 path = "src/main.rs"
 
+[features]
+default = ["local-embeddings"]
+local-embeddings = ["makakoo-core/local-embeddings"]
+
 [dependencies]
-makakoo-core = { path = "../makakoo-core" }
+makakoo-core = { path = "../makakoo-core", default-features = false }
 makakoo-docs-mcp = { path = "../makakoo-docs-mcp" }
 makakoo-platform = { path = "../makakoo-platform" }
 rusqlite.workspace = true

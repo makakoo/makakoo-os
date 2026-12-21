@@ -18,7 +18,8 @@ use super::vector_claim::{clear_claim_meta, lease_fresh};
 
 pub use super::vector_claim::REBUILD_LEASE_MS;
 pub use super::vector_probe::{
-    check_and_probe_brain_on_open, probe_and_reconcile_brain, search_brain_vectors_checked,
+    check_and_probe_brain_on_open, probe_and_reconcile_brain, search_brain_hybrid,
+    search_brain_vectors_checked, search_semantic_hits,
 };
 pub use super::vector_rebuild::{
     embed_pending_brain, rebuild_brain_vectors, resolve_rebuild_call_timeout,
@@ -141,6 +142,29 @@ impl SuperbrainStore {
             short_embed_alias,
             stale_reason,
         })
+    }
+
+    /// One-shot sync does not run the daemon's startup probe. Detect a
+    /// backend switch even if every document already has an old vector.
+    pub(crate) fn vector_status_for_sync(
+        &self,
+        bulk: &crate::embeddings::EmbeddingClient,
+    ) -> Result<BrainVectorStatus> {
+        let status = self.vector_status()?;
+        if let (Some(model), Some(dim)) = (status.embed_model.as_deref(), status.embed_dim) {
+            let alias_changed = status
+                .embed_alias
+                .as_deref()
+                .is_some_and(|alias| alias != bulk.model());
+            let wrong_local_space = bulk.is_local()
+                && (model != bulk.model() || dim != crate::embeddings::install::DIM);
+            if status.index_state == IndexModelState::Ready && (alias_changed || wrong_local_space)
+            {
+                self.mark_stale_if_ready_for(model, dim, EMBED_MODEL_CHANGED_REASON)?;
+                return self.vector_status();
+            }
+        }
+        Ok(status)
     }
 
     pub fn is_vectors_ready(&self) -> Result<bool> {

@@ -355,7 +355,8 @@ impl SuperbrainStore {
     ///
     /// When a multi-document chunk request fails, that chunk is retried one
     /// document at a time so one bad document never blocks its neighbours; the
-    /// failing document alone is skipped and logged once per tick.
+    /// failing document alone is skipped and logged once per tick. If the
+    /// local model writes nothing, surface the first error to the caller.
     pub async fn sync_vectors_with_embedder(
         &self,
         embedder: &EmbeddingClient,
@@ -373,6 +374,7 @@ impl SuperbrainStore {
         let limits = embedder.request_limits();
         let missing = self.docs_missing_vectors(limit)?;
         let mut written = 0usize;
+        let mut first_failure = None;
         let mut logged_failures: HashSet<&str> = HashSet::new();
         for chunk in missing.chunks(limits.max_batch.max(1)) {
             let texts: Vec<String> = chunk
@@ -390,7 +392,9 @@ impl SuperbrainStore {
                 batch_outcome if chunk.len() == 1 => {
                     let doc_id = chunk[0].0.as_str();
                     if logged_failures.insert(doc_id) {
-                        log_top_up_skip(doc_id, batch_outcome.err().as_ref());
+                        let error = batch_outcome.err();
+                        log_top_up_skip(doc_id, error.as_ref());
+                        first_failure = first_failure.or(error);
                     }
                 }
                 _ => {
@@ -414,7 +418,9 @@ impl SuperbrainStore {
                             single_outcome => {
                                 let doc_id = doc.0.as_str();
                                 if logged_failures.insert(doc_id) {
-                                    log_top_up_skip(doc_id, single_outcome.err().as_ref());
+                                    let error = single_outcome.err();
+                                    log_top_up_skip(doc_id, error.as_ref());
+                                    first_failure = first_failure.or(error);
                                 }
                             }
                         }
@@ -423,6 +429,13 @@ impl SuperbrainStore {
                         break;
                     }
                 }
+            }
+        }
+        // A gateway may refuse single documents; those are skipped. The local
+        // model either loads or fails for every document, so report that.
+        if written == 0 && embedder.is_local() {
+            if let Some(error) = first_failure {
+                return Err(error);
             }
         }
         Ok(written)
@@ -452,7 +465,7 @@ pub async fn embed_pending_brain(
     short: Option<Arc<EmbeddingClient>>,
     limit: usize,
 ) -> Result<usize> {
-    let status = store.vector_status()?;
+    let status = store.vector_status_for_sync(&bulk)?;
     let has_model = status.embed_model.is_some() && status.embed_dim.is_some();
     if status.index_state == IndexModelState::Ready && has_model {
         return store.sync_vectors_with_embedder(&bulk, limit).await;

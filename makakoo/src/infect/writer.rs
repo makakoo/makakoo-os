@@ -590,7 +590,7 @@ fn opencode_entry_version(entry: &str) -> Option<String> {
 /// when missing). Robust against partial / malformed YAML — returns
 /// empty string for any unexpected shape so the caller can write a
 /// fresh value without throwing.
-fn kimi_role_additional(doc: &serde_yaml_ng::Value) -> String {
+pub(super) fn kimi_role_additional(doc: &serde_yaml_ng::Value) -> String {
     doc.get("agent")
         .and_then(|a| a.get("system_prompt_args"))
         .and_then(|s| s.get("ROLE_ADDITIONAL"))

@@ -207,3 +207,73 @@ async fn maybe_trigger_brain_rebuild(
         )
         .await;
 }
+
+/// Resolve checked vector hits to the same source-aware records as FTS.
+pub async fn search_semantic_hits(
+    store: &Arc<SuperbrainStore>,
+    short: &Arc<EmbeddingClient>,
+    bulk: Option<&Arc<EmbeddingClient>>,
+    coordinator: &Arc<BrainRebuildCoordinator>,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<super::store::SearchHit>> {
+    let vectors =
+        search_brain_vectors_checked(store, short, bulk, coordinator, query, limit).await?;
+    let mut hits = Vec::with_capacity(vectors.len());
+    for hit in vectors {
+        if let Some(doc) = store.get_document(&hit.doc_id)? {
+            hits.push(super::store::SearchHit {
+                doc_id: doc.doc_id,
+                content: doc.content,
+                doc_type: doc.doc_type,
+                score: hit.similarity,
+                metadata: doc.metadata,
+                source_name: doc.source_name,
+                source_type: doc.source_type,
+                source_role: doc.source_role,
+                relative_path: doc.relative_path,
+            });
+        }
+    }
+    Ok(hits)
+}
+
+/// Interleave ranks, not raw BM25 and cosine scores. A missing, stale or
+/// temporarily unavailable vector index must not hide a keyword result.
+pub async fn search_brain_hybrid(
+    store: &Arc<SuperbrainStore>,
+    short: Option<&Arc<EmbeddingClient>>,
+    bulk: Option<&Arc<EmbeddingClient>>,
+    coordinator: &Arc<BrainRebuildCoordinator>,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<super::store::SearchHit>> {
+    let keywords = store.search(query, limit)?;
+    let Some(short) = short.filter(|_| limit > 0) else {
+        return Ok(keywords);
+    };
+    let semantic = match search_semantic_hits(store, short, bulk, coordinator, query, limit).await {
+        Ok(v) if !v.is_empty() => v,
+        Ok(_) => return Ok(keywords),
+        Err(error) => {
+            tracing::warn!(%error, "vector search failed; using keyword results");
+            return Ok(keywords);
+        }
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut hits = Vec::new();
+    let mut left = keywords.into_iter();
+    let mut right = semantic.into_iter();
+    while hits.len() < limit {
+        let pair = [left.next(), right.next()];
+        if pair.iter().all(Option::is_none) {
+            break;
+        }
+        for hit in pair.into_iter().flatten() {
+            if hits.len() < limit && seen.insert(hit.doc_id.clone()) {
+                hits.push(hit);
+            }
+        }
+    }
+    Ok(hits)
+}

@@ -1,4 +1,4 @@
-//! Embeddings client for OpenAI-compatible `/embeddings` endpoints.
+//! Local E5 and OpenAI-compatible HTTP embeddings behind one bounded client.
 //!
 //! Default model: `qwen3-embedding:0.6b` — matches the canonical Brain
 //! sync model used by the reference install.
@@ -12,10 +12,45 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use once_cell::sync::OnceCell;
-use serde_json::{json, Value};
 
 use crate::error::{MakakooError, Result};
 use crate::llm::DEFAULT_BASE_URL;
+
+mod gateway;
+pub mod install;
+mod local;
+use local::{InputKind, Local};
+
+#[cfg(all(
+    feature = "local-embeddings",
+    any(target_os = "macos", all(target_os = "linux", target_env = "gnu")),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+))]
+mod inference;
+
+#[cfg(not(all(
+    feature = "local-embeddings",
+    any(target_os = "macos", all(target_os = "linux", target_env = "gnu")),
+    any(target_arch = "aarch64", target_arch = "x86_64")
+)))]
+mod inference {
+    pub(super) const SUPPORTED: bool = false;
+
+    pub(super) fn embed(_: &std::path::Path, _: &[String]) -> super::Result<Vec<Vec<f32>>> {
+        Err(super::MakakooError::config(
+            "local embeddings are unavailable in this build",
+        ))
+    }
+}
+
+trait Embedder {
+    async fn embed_chunk(
+        &self,
+        texts: &[&str],
+        kind: InputKind,
+        timeout: Option<Duration>,
+    ) -> Result<EmbedBatchResult>;
+}
 
 #[path = "embeddings_response.rs"]
 mod response;
@@ -143,16 +178,14 @@ pub struct EmbedBatchResult {
     pub dim: usize,
 }
 
-/// Resolve the short-call embedding model from `MAKAKOO_EMBED_MODEL`, falling
-/// back to [`DEFAULT_EMBED_MODEL`].
+/// Resolve the active query alias, including the installed local model.
 pub fn resolve_short_model() -> String {
-    resolve_short_model_with(|k| std::env::var(k).ok())
+    EmbeddingClient::new().model().to_owned()
 }
 
-/// Resolve the bulk-indexing embedding model from `MAKAKOO_BULK_EMBED_MODEL`,
-/// falling back to `MAKAKOO_EMBED_MODEL`, then [`DEFAULT_EMBED_MODEL`].
+/// Resolve the active document alias with the same backend selection as sync.
 pub fn resolve_bulk_model() -> String {
-    resolve_bulk_model_with(|k| std::env::var(k).ok())
+    EmbeddingClient::new_bulk().model().to_owned()
 }
 
 pub(crate) fn resolve_short_model_with(get_env: impl Fn(&str) -> Option<String>) -> String {
@@ -170,14 +203,20 @@ pub(crate) fn resolve_bulk_model_with(get_env: impl Fn(&str) -> Option<String>) 
 }
 
 #[derive(Debug, Clone)]
-pub struct EmbeddingClient {
+struct Gateway {
     base_url: String,
     api_key: Option<String>,
     model: String,
+    client: Arc<OnceCell<reqwest::Client>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct EmbeddingClient {
+    gateway: Gateway,
+    local: Option<Local>,
     timeout: Option<Duration>,
     max_batch: Option<usize>,
     max_input_bytes: Option<usize>,
-    client: Arc<OnceCell<reqwest::Client>>,
 }
 
 impl Default for EmbeddingClient {
@@ -189,54 +228,76 @@ impl Default for EmbeddingClient {
 impl EmbeddingClient {
     /// Construct a client for short/interactive embedding calls (`MAKAKOO_EMBED_MODEL`).
     pub fn new() -> Self {
-        Self::from_model(resolve_short_model())
+        Self::configured(false)
     }
 
     /// Construct a client for bulk indexing (`MAKAKOO_BULK_EMBED_MODEL`, falling
     /// back to `MAKAKOO_EMBED_MODEL`).
     pub fn new_bulk() -> Self {
-        Self::from_model(resolve_bulk_model())
+        Self::configured(true)
     }
 
-    fn from_model(model: String) -> Self {
-        let base_url = std::env::var("AIL_BASE_URL")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
-        let api_key = std::env::var("AIL_API_KEY").ok().filter(|s| !s.is_empty());
+    fn configured(bulk: bool) -> Self {
+        Self::select(
+            bulk,
+            inference::SUPPORTED,
+            &crate::platform::makakoo_home(),
+            |k| std::env::var(k).ok(),
+        )
+    }
+
+    fn select(
+        bulk: bool,
+        supported: bool,
+        home: &std::path::Path,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> Self {
+        let model = if bulk {
+            resolve_bulk_model_with(&env)
+        } else {
+            resolve_short_model_with(&env)
+        };
+        let base_url = env("AIL_BASE_URL").filter(|s| !s.trim().is_empty());
+        // A bulk-only override must not split query and document embedding spaces.
+        let explicit = base_url.is_some()
+            || ["MAKAKOO_EMBED_MODEL", "MAKAKOO_BULK_EMBED_MODEL"]
+                .iter()
+                .any(|k| env(k).is_some_and(|s| !s.trim().is_empty()));
+        let local = (supported && !explicit)
+            .then(|| install::directory(home))
+            .filter(|dir| install::present(dir))
+            .map(Local);
         Self {
-            base_url,
-            api_key,
-            model,
+            gateway: Gateway {
+                base_url: base_url.unwrap_or_else(|| DEFAULT_BASE_URL.to_string()),
+                api_key: env("AIL_API_KEY").filter(|s| !s.is_empty()),
+                model,
+                client: Arc::new(OnceCell::new()),
+            },
+            local,
             timeout: None,
             max_batch: None,
             max_input_bytes: None,
-            client: Arc::new(OnceCell::new()),
         }
     }
 
-    fn http_client(&self) -> Result<&reqwest::Client> {
-        self.client.get_or_try_init(|| {
-            reqwest::Client::builder()
-                .timeout(DEFAULT_EMBED_TIMEOUT)
-                .build()
-                .map_err(|e| MakakooError::llm(format!("embedding http client init failed: {e}")))
-        })
+    pub fn is_local(&self) -> bool {
+        self.local.is_some()
     }
 
     pub fn with_base_url(base_url: impl Into<String>) -> Self {
-        let mut c = Self::new();
-        c.base_url = base_url.into();
-        c
+        Self::new().with_endpoint(base_url)
     }
 
     pub fn with_endpoint(mut self, base_url: impl Into<String>) -> Self {
-        self.base_url = base_url.into();
+        self.local = None;
+        self.gateway.base_url = base_url.into();
         self
     }
 
     pub fn with_model(mut self, model: impl Into<String>) -> Self {
-        self.model = model.into();
+        self.local = None;
+        self.gateway.model = model.into();
         self
     }
 
@@ -276,11 +337,15 @@ impl EmbeddingClient {
     }
 
     pub fn base_url(&self) -> &str {
-        &self.base_url
+        &self.gateway.base_url
     }
 
     pub fn model(&self) -> &str {
-        &self.model
+        if self.is_local() {
+            install::MODEL
+        } else {
+            &self.gateway.model
+        }
     }
 
     /// Embed a single text, returning only the vector.
@@ -293,7 +358,7 @@ impl EmbeddingClient {
         let limits = self.request_limits();
         let truncated = limits.truncate_input(text);
         let mut batch = self
-            .request_embeddings_chunk(&[truncated], self.timeout)
+            .request_embeddings_chunk(&[truncated], InputKind::Query, self.timeout)
             .await?;
         let vector = batch
             .vectors
@@ -339,8 +404,13 @@ impl EmbeddingClient {
     /// Probe the endpoint's reported `(model, dim)` with an explicit per-call
     /// timeout.
     pub async fn probe_model_with_timeout(&self, timeout: Duration) -> Result<(String, usize)> {
+        // The local artifact has a pinned identity. Probing at MCP startup
+        // must not open the model, initialize the runtime or run inference.
+        if self.is_local() {
+            return Ok((install::MODEL.to_owned(), install::DIM));
+        }
         let res = self
-            .request_embeddings_chunk(&["probe"], Some(timeout))
+            .request_embeddings_chunk(&["probe"], InputKind::Query, Some(timeout))
             .await?;
         if res.dim == 0 {
             return Err(MakakooError::llm(
@@ -358,7 +428,7 @@ impl EmbeddingClient {
         if texts.is_empty() {
             return Ok(EmbedBatchResult {
                 vectors: Vec::new(),
-                model: self.model.clone(),
+                model: self.model().to_owned(),
                 dim: 0,
             });
         }
@@ -369,7 +439,9 @@ impl EmbeddingClient {
         let mut reported_dim: Option<usize> = None;
 
         for batch in batches {
-            let sub = self.request_embeddings_chunk(&batch, timeout).await?;
+            let sub = self
+                .request_embeddings_chunk(&batch, InputKind::Passage, timeout)
+                .await?;
             if sub.vectors.is_empty() {
                 return Err(MakakooError::llm("embeddings response was empty"));
             }
@@ -404,7 +476,7 @@ impl EmbeddingClient {
 
         Ok(EmbedBatchResult {
             vectors: all_vectors,
-            model: reported_model.unwrap_or_else(|| self.model.clone()),
+            model: reported_model.unwrap_or_else(|| self.model().to_owned()),
             dim: reported_dim.unwrap_or(0),
         })
     }
@@ -412,49 +484,12 @@ impl EmbeddingClient {
     async fn request_embeddings_chunk(
         &self,
         texts: &[&str],
+        kind: InputKind,
         timeout: Option<Duration>,
     ) -> Result<EmbedBatchResult> {
-        let url = format!("{}/embeddings", self.base_url);
-        let body = json!({
-            "model": self.model,
-            "input": texts,
-        });
-        let mut req = self.http_client()?.post(&url).json(&body);
-        if let Some(t) = timeout {
-            req = req.timeout(t);
+        match &self.local {
+            Some(local) => local.embed_chunk(texts, kind, timeout).await,
+            None => self.gateway.embed_chunk(texts, kind, timeout).await,
         }
-        if let Some(k) = &self.api_key {
-            req = req.header("Authorization", format!("Bearer {k}"));
-        }
-        let resp = req.send().await?;
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            return Err(MakakooError::llm(format!("http {status}: {text}")));
-        }
-        let v: Value = resp.json().await?;
-        let reported_model = v
-            .get("model")
-            .and_then(|m| m.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| self.model.clone());
-        let data = v
-            .get("data")
-            .and_then(|d| d.as_array())
-            .ok_or_else(|| MakakooError::llm("no data array in embeddings response"))?;
-        let out = response::order_embedding_items(data)?;
-        let dim = out.first().map(|vec| vec.len()).unwrap_or(0);
-        if out.iter().any(|vec| vec.len() != dim) {
-            return Err(MakakooError::llm(
-                "inconsistent embedding dimensions in batch response",
-            ));
-        }
-        Ok(EmbedBatchResult {
-            vectors: out,
-            model: reported_model,
-            dim,
-        })
     }
 }

@@ -638,6 +638,11 @@ impl SuperbrainStore {
             )
             .optional()?;
         if let Some((rid, old_name, old_content, old_entities)) = &existing {
+            // The upsert preserves the row ID. Invalidate the previous text's
+            // vector in the same transaction so the next top-up sees this edit.
+            if old_content != content {
+                tx.execute("DELETE FROM brain_vectors WHERE doc_id = ?1", params![rid])?;
+            }
             let old_fts_entities = stored_entities_for_fts_json(old_entities)?;
             tx.execute(
                 "INSERT INTO brain_fts(brain_fts, rowid, name, content, entities)
@@ -1129,6 +1134,27 @@ mod tests {
         let path = dir.path().join("superbrain.db");
         let store = SuperbrainStore::open(&path).unwrap();
         (dir, store)
+    }
+
+    #[test]
+    fn editing_content_invalidates_the_vector_but_reindexing_does_not() {
+        let (_dir, store) = tmp_store();
+        let write = |text| {
+            store
+                .write_document("one.md", text, "page", json!([]))
+                .unwrap()
+        };
+        write("original");
+        store
+            .store_vector_with_model("one.md", &[1., 0.], "test-model")
+            .unwrap();
+        write("original");
+        assert!(store.docs_missing_vectors(1).unwrap().is_empty());
+        write("changed");
+        assert_eq!(
+            store.docs_missing_vectors(1).unwrap(),
+            vec![("one.md".to_string(), "changed".to_string())]
+        );
     }
 
     #[test]

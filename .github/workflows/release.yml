@@ -47,17 +47,29 @@ jobs:
             archive: tar.gz
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
+            container: ubuntu:20.04
             archive: tar.gz
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-latest
+            container: ubuntu:20.04
             archive: tar.gz
-            # Linux cross — gcc-aarch64-linux-gnu is in ubuntu-latest apt.
             cross: true
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             archive: zip
     runs-on: ${{ matrix.os }}
+    # Link both Linux binaries against the oldest supported glibc and
+    # libstdc++. Static ORT alone does not set the executable's ABI floor.
+    container: ${{ matrix.container }}
     steps:
+      - name: Install Linux build tools
+        if: matrix.container
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential ca-certificates curl git libdbus-1-dev libdigest-sha-perl \
+            libssl-dev pkg-config
+
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
 
       - name: Install Rust toolchain
@@ -68,22 +80,41 @@ jobs:
       - name: Install cross toolchain (aarch64-linux only)
         if: matrix.cross == true
         run: |
-          sudo apt-get update
-          sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
+          apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu
           mkdir -p .cargo
           cat >> .cargo/config.toml <<'EOF'
           [target.aarch64-unknown-linux-gnu]
           linker = "aarch64-linux-gnu-gcc"
           EOF
 
-      - name: Install Linux build deps
-        if: matrix.os == 'ubuntu-latest'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libdbus-1-dev pkg-config
-
       - name: Build release binaries
-        run: cargo build --release --locked --bins --target ${{ matrix.target }}
+        run: cargo build -j 4 --release --locked --bins --target ${{ matrix.target }}
+
+      - name: Check macOS static ONNX Runtime linkage
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          for bin in target/${{ matrix.target }}/release/{makakoo,makakoo-mcp}; do
+            otool -L "$bin" | awk '/libonnxruntime/ {print; exit 1}'
+          done
+
+      - name: Check Linux ABI and static ONNX Runtime linkage
+        if: matrix.container
+        shell: bash
+        run: |
+          set -euo pipefail
+          for bin in target/${{ matrix.target }}/release/{makakoo,makakoo-mcp}; do
+            readelf -d "$bin" | awk '/NEEDED.*onnxruntime/ {print; exit 1}'
+            readelf -V "$bin" | awk '/Name: GLIBC(XX)?_/ {
+              split($3, v, "[_.]")
+              if ((v[1] == "GLIBC" && v[3] + 0 > 31) ||
+                  (v[1] == "GLIBCXX" && v[4] + 0 > 28)) {
+                print "Unsupported Ubuntu 20.04 dependency:", $3
+                exit 1
+              }
+            }'
+          done
 
       - name: Package tarball (Unix)
         if: matrix.archive == 'tar.gz'
