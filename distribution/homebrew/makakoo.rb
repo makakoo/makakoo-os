@@ -14,28 +14,28 @@
 class Makakoo < Formula
   desc "Autonomous cognitive extension for any AI CLI"
   homepage "https://makakoo.com"
-  version "0.5.1"
+  version "0.5.3"
   license "MIT"
 
   on_macos do
     on_arm do
       url "https://github.com/makakoo/makakoo-os/releases/download/v#{version}/makakoo-aarch64-apple-darwin.tar.gz"
-      sha256 "1eb4db14889c3fae17ff3959f1f6b32c4b3dfa1945c5edee8a550e4fbecacbe6"
+      sha256 "e3a4a3c79ab9abac1aa9e676d5aa27a6a07cf5483b2c601b574698dacbb0c9f5"
     end
     on_intel do
       url "https://github.com/makakoo/makakoo-os/releases/download/v#{version}/makakoo-x86_64-apple-darwin.tar.gz"
-      sha256 "9457433e78e147d1a36d69da661529e545892a893e4a7ad58dca9ce9ee8aa66f"
+      sha256 "ff7da9138345d218da7df4c28ef4961d88d4b0e3b1bd5a7427b21d786cfa0f26"
     end
   end
 
   on_linux do
     on_intel do
       url "https://github.com/makakoo/makakoo-os/releases/download/v#{version}/makakoo-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "dd8b5b0d73c2e268a37a01726ad3bd5e1944ff63eae0240d501191d8b913f673"
+      sha256 "d3a3fd66d564690b7b2a2a6c783f10ff8e2078435a534555d05a9ff61bdd5aee"
     end
     on_arm do
       url "https://github.com/makakoo/makakoo-os/releases/download/v#{version}/makakoo-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "4884be4719143c05524dde28213cb301fe02534ee4fd67bb5cdef3a9acbcf784"
+      sha256 "f8e947f09e11474c90a241b50a49933b7cb6fb8d9ed7f2274f5875a1d5037bbf"
     end
   end
 
