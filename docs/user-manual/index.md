@@ -37,7 +37,8 @@ makakoo <command> [options] [arguments]
 | [update](makakoo-update.md) | Primary self-update command. Auto-detects cargo / brew / curl-pipe and updates `makakoo` + `makakoo-mcp`. |
 | [upgrade](makakoo-upgrade.md) | Legacy alias for `makakoo update`. |
 | [query](makakoo-query.md) | Search the Brain with LLM synthesis |
-| [search](makakoo-search.md) | Full-text search the Brain |
+| [search](makakoo-search.md) | Search the Brain by keyword or meaning |
+| [embed](makakoo-embed.md) | Install, verify or remove offline multilingual embeddings |
 | [infect](makakoo-infect.md) | Infect AI CLIs with shared brain |
 | [uninfect](makakoo-uninfect.md) | Remove infection from CLIs |
 | [plugin](makakoo-plugin.md) | Install and manage plugins |

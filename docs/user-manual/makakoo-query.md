@@ -46,10 +46,10 @@ makakoo query "summarize all career decisions from last month" \
 ## How it works
 
 1. FTS5 keyword search over `superbrain.db` (journals + pages + auto-memory).
-2. Vector similarity search (when embeddings are present) with the same query.
-3. Top-k hits merged, deduplicated, and ranked.
+2. Vector similarity search with the same query when embeddings are present. [Local E5](makakoo-embed.md) can run retrieval offline; the chat LLM is still required for synthesis.
+3. Keyword and semantic ranks interleaved and deduplicated up to the requested limit.
 4. LLM prompt assembled with L0 (persona) + L1 (session context) + L2 (hits).
-5. LLM response streamed to stdout, followed by a source citations block.
+5. The answer is printed to stdout.
 
 ## Related commands
 

@@ -384,3 +384,41 @@ async fn embed_batch_errors_when_model_changes_across_split_requests() {
         "unexpected error: {err}"
     );
 }
+
+#[tokio::test]
+async fn local_selection_and_probing_are_lazy_and_overrides_keep_the_gateway() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = install::directory(home.path());
+    let select = |bulk, supported, key: &str, value: &str| {
+        EmbeddingClient::select(bulk, supported, home.path(), |k| {
+            (k == key).then(|| value.to_owned())
+        })
+    };
+    assert!(!select(false, true, "", "").is_local());
+    std::fs::create_dir_all(&dir).unwrap();
+    // Deliberately invalid: opening the model here would make the probe fail.
+    for name in ["model.onnx", "tokenizer.json"] {
+        std::fs::write(dir.join(name), "placeholder").unwrap();
+    }
+    for bulk in [true, false] {
+        let local = select(bulk, true, "MAKAKOO_EMBED_MODEL", "  ");
+        assert!(local.is_local());
+        assert_eq!(local.model(), install::MODEL);
+        assert_eq!(
+            local.probe_model().await.unwrap(),
+            (install::MODEL.to_owned(), 384)
+        );
+        assert!(local.embed_batch(&[]).await.unwrap().is_empty());
+        assert!(local.gateway.client.get().is_none());
+        assert!(!local.clone().with_endpoint("http://localhost").is_local());
+        assert!(!local.with_model("explicit").is_local());
+        assert!(!select(bulk, false, "", "").is_local());
+        for key in [
+            "AIL_BASE_URL",
+            "MAKAKOO_EMBED_MODEL",
+            "MAKAKOO_BULK_EMBED_MODEL",
+        ] {
+            assert!(!select(bulk, true, key, "explicit").is_local());
+        }
+    }
+}

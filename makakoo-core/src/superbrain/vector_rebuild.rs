@@ -403,7 +403,7 @@ impl BrainRebuildCoordinator {
         short: Option<Arc<EmbeddingClient>>,
         limit: usize,
     ) -> Result<BrainSyncOutcome> {
-        let status = store.vector_status()?;
+        let status = store.vector_status_for_sync(&bulk)?;
         let has_model = status.embed_model.is_some() && status.embed_dim.is_some();
         if status.index_state == IndexModelState::Ready && has_model {
             let n = store.sync_vectors_with_embedder(&bulk, limit).await?;

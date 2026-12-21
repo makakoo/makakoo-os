@@ -42,8 +42,9 @@ makakoo sync --embed --embed-limit 200
 
 ## Embeddings & wake locks
 
-`--embed` fills missing vector embeddings when the embedding gateway is
-reachable (best-effort, capped by `--embed-limit`). While `--embed` is actively
+`--embed` uses the [installed local model](makakoo-embed.md) or an
+embedding gateway. It is best-effort: `--embed-limit` caps incremental
+top-ups, not a full rebuild after a model change. While `--embed` is actively
 running, Makakoo acquires a scoped OS idle-sleep guard (`caffeinate -i` on
 macOS, `systemd-inhibit` on Linux, `SetThreadExecutionState` on Windows) so a
 long embedding batch does not stall if your laptop idles. The display may still

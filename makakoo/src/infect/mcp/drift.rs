@@ -186,14 +186,13 @@ pub fn audit(
                 // so watchdog performs consent-checked scoped repair instead of
                 // clobbering it with `infect --global`.
                 if state.find_entry_for_host(&name_lc).is_some() {
-                    if let Some(mem_host) = MemoryHost::parse(&name_lc) {
+                    if let Some(mem_host) = MemoryHost::parse(&path_env, &name_lc) {
                         let v = verify_one_host(&path_env, mem_host, &state);
                         match v.status {
                             VerifyStatus::Configured if v.up_to_date => {}
                             VerifyStatus::Configured | VerifyStatus::Missing => {
                                 r.memory_only_missing = true;
                             }
-                            VerifyStatus::Unsupported => {}
                             VerifyStatus::Conflict
                             | VerifyStatus::NotOwned
                             | VerifyStatus::RevokedBlockPresent

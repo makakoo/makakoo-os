@@ -36,8 +36,8 @@ use crate::infect::pointer::{
     render_memory_only_pointer_body_for_paths,
 };
 use crate::infect::slots::{
-    SlotFormat, CODEX_UNSUPPORTED_REASON, MEMORY_INSTRUCTIONS_FILE_BLOCK_ID,
-    MEMORY_OPENCODE_BLOCK_ID, MEMORY_OPENCODE_LEGACY_BLOCK_ID,
+    SlotFormat, MEMORY_INSTRUCTIONS_FILE_BLOCK_ID, MEMORY_OPENCODE_BLOCK_ID,
+    MEMORY_OPENCODE_LEGACY_BLOCK_ID,
 };
 
 use safe_fs::{
@@ -92,17 +92,17 @@ pub struct OperationHooks<'a> {
 
 /// Parse and deduplicate `--host` CLI arguments, preserving order.
 /// Rejects empty lists and unsupported host names.
-pub fn parse_hosts(raw: &[String]) -> Result<Vec<MemoryHost>> {
+pub fn parse_hosts<'a>(env: &'a PathEnv, raw: &[String]) -> Result<Vec<MemoryHost<'a>>> {
     if raw.is_empty() {
         bail!(
-            "--memory-only requires at least one --host <id> (supported: codex, claude, gemini, opencode)"
+            "--memory-only requires at least one --host <id> (use a built-in or registered host from makakoo cli list)"
         );
     }
     let mut out = Vec::new();
     for item in raw {
-        let Some(host) = MemoryHost::parse(item) else {
+        let Some(host) = MemoryHost::parse(env, item) else {
             bail!(
-                "unsupported --host '{}' for --memory-only (supported: codex, claude, gemini, opencode)",
+                "unsupported --host '{}' for --memory-only (use a built-in or registered host from makakoo cli list)",
                 item
             );
         };
@@ -118,7 +118,7 @@ pub fn parse_hosts(raw: &[String]) -> Result<Vec<MemoryHost>> {
 /// resolved destination identity, not merely by host name.
 pub fn revoked_destination_paths(env: &PathEnv, revoked_hosts: &BTreeSet<String>) -> Vec<PathBuf> {
     let mut paths = Vec::new();
-    for &host in MemoryHost::ALL {
+    for host in MemoryHost::all(env) {
         if !revoked_hosts.contains(host.as_str()) {
             continue;
         }
@@ -127,23 +127,17 @@ pub fn revoked_destination_paths(env: &PathEnv, revoked_hosts: &BTreeSet<String>
             paths.push(canon);
         }
         // Also cover Codex's legacy orphan slot and default slot when CODEX_HOME is set.
-        if host == MemoryHost::Codex {
+        if host.as_str() == "codex" {
+            if let Ok(canon) = canonicalize_existing_prefix(&env.home.join("AGENTS.md")) {
+                paths.push(canon);
+            }
             let orphan = env.home.join(".codex").join("instructions.md");
             if let Ok(canon) = canonicalize_existing_prefix(&orphan) {
                 paths.push(canon);
             }
         }
         // Also cover default dotdir slots in case env overrides differ from global writer paths.
-        let default_slot = match host {
-            MemoryHost::Codex => env.home.join("AGENTS.md"),
-            MemoryHost::Claude => env.home.join(".claude").join("CLAUDE.md"),
-            MemoryHost::Gemini => env.home.join(".gemini").join("GEMINI.md"),
-            MemoryHost::OpenCode => env
-                .home
-                .join(".config")
-                .join("opencode")
-                .join("opencode.json"),
-        };
+        let default_slot = host.default_slot_path(env);
         if let Ok(canon) = canonicalize_existing_prefix(&default_slot) {
             if !paths.contains(&canon) {
                 paths.push(canon);
@@ -186,7 +180,7 @@ fn check_not_shared_with_other_host(
     locked_real_path: &Path,
     state: &MemoryInfectState,
 ) -> Result<()> {
-    for &other in MemoryHost::ALL {
+    for other in MemoryHost::all(env) {
         if other == host {
             continue;
         }
@@ -250,33 +244,30 @@ pub enum MemoryInfectOutcome {
     Unchanged,
     DryRun,
     Absent,
-    Unsupported(String),
     Conflict(String),
     Refused(String),
 }
 
 #[derive(Debug, Clone)]
-pub struct MemoryInfectHostResult {
-    pub host: MemoryHost,
+pub struct MemoryInfectHostResult<'a> {
+    pub host: MemoryHost<'a>,
     pub path: PathBuf,
     pub outcome: MemoryInfectOutcome,
 }
 
 #[derive(Debug, Clone)]
-pub struct MemoryInfectReport {
-    pub results: Vec<MemoryInfectHostResult>,
+pub struct MemoryInfectReport<'a> {
+    pub results: Vec<MemoryInfectHostResult<'a>>,
     pub dry_run: bool,
     pub repair_only: bool,
 }
 
-impl MemoryInfectReport {
+impl MemoryInfectReport<'_> {
     pub fn has_failures(&self) -> bool {
         self.results.iter().any(|r| {
             matches!(
                 r.outcome,
-                MemoryInfectOutcome::Unsupported(_)
-                    | MemoryInfectOutcome::Conflict(_)
-                    | MemoryInfectOutcome::Refused(_)
+                MemoryInfectOutcome::Conflict(_) | MemoryInfectOutcome::Refused(_)
             )
         })
     }
@@ -295,7 +286,6 @@ impl MemoryInfectReport {
                 MemoryInfectOutcome::Unchanged => ("unchanged", None),
                 MemoryInfectOutcome::DryRun => ("would-write", None),
                 MemoryInfectOutcome::Absent => ("absent", Some("host not installed; skipped")),
-                MemoryInfectOutcome::Unsupported(m) => ("unsupported", Some(m.as_str())),
                 MemoryInfectOutcome::Conflict(m) => ("conflict", Some(m.as_str())),
                 MemoryInfectOutcome::Refused(m) => ("refused", Some(m.as_str())),
             };
@@ -324,8 +314,8 @@ pub enum MemoryUninfectOutcome {
 }
 
 #[derive(Debug, Clone)]
-pub struct MemoryUninfectHostResult {
-    pub host: MemoryHost,
+pub struct MemoryUninfectHostResult<'a> {
+    pub host: MemoryHost<'a>,
     pub path: PathBuf,
     pub revoked: bool,
     pub residual_wiring: Vec<String>,
@@ -333,12 +323,12 @@ pub struct MemoryUninfectHostResult {
 }
 
 #[derive(Debug, Clone)]
-pub struct MemoryUninfectReport {
-    pub results: Vec<MemoryUninfectHostResult>,
+pub struct MemoryUninfectReport<'a> {
+    pub results: Vec<MemoryUninfectHostResult<'a>>,
     pub dry_run: bool,
 }
 
-impl MemoryUninfectReport {
+impl MemoryUninfectReport<'_> {
     pub fn has_failures(&self) -> bool {
         self.results.iter().any(|r| {
             matches!(
@@ -399,7 +389,6 @@ pub enum VerifyStatus {
     RevokedBlockPresent,
     Revoked,
     Refused,
-    Unsupported,
 }
 
 impl VerifyStatus {
@@ -412,7 +401,6 @@ impl VerifyStatus {
             VerifyStatus::RevokedBlockPresent => "revoked-block-present",
             VerifyStatus::Revoked => "revoked",
             VerifyStatus::Refused => "refused",
-            VerifyStatus::Unsupported => "unsupported",
         }
     }
 }
@@ -428,7 +416,7 @@ pub struct MemoryVerifyHostResult {
     pub host: String,
     pub status: VerifyStatus,
     /// Resolved real path of the host's target slot file (best-effort resolved
-    /// path when the target itself is refused or unsupported).
+    /// path when the target itself is refused).
     pub slot_path: String,
     /// Slot serialization format (`markdown` or `opencode-json`).
     pub format: VerifySlotFormat,
@@ -449,13 +437,12 @@ pub struct MemoryVerifyHostResult {
     /// Canonicalized paths that are NOT erased by `makakoo uninfect --memory-only`.
     pub persists_after_disconnect: Vec<String>,
     /// `true` when an owned CW-4.1 block/entry exists on disk (e.g. a previously
-    /// owned Codex block on an `unsupported` host, or an OpenCode CW-4.1 inline
+    /// owned Codex block in ~/AGENTS.md, or an OpenCode CW-4.1 inline
     /// prose entry pending migration).
     pub legacy_block_present: bool,
     /// Unmanaged legacy wiring left untouched by revocation.
     pub residual_wiring: Vec<String>,
-    /// Machine/human reason when not clean & up-to-date (e.g.
-    /// `codex-global-slot-not-loaded` for Codex under D15), or `null`.
+    /// An explanation of the status, or null.
     pub reason: Option<String>,
     #[serde(skip)]
     pub path: String,
@@ -529,11 +516,11 @@ impl MemoryVerifyReport {
 // 1. Confined memory-only infect & repair-only operation
 // ───────────────────────────────────────────────────────────────────────────
 
-pub fn infect_memory_only(
+pub fn infect_memory_only<'a>(
     env: &PathEnv,
-    hosts: &[MemoryHost],
+    hosts: &[MemoryHost<'a>],
     dry_run: bool,
-) -> Result<MemoryInfectReport> {
+) -> Result<MemoryInfectReport<'a>> {
     infect_memory_only_with_hooks(
         env,
         hosts,
@@ -543,13 +530,13 @@ pub fn infect_memory_only(
     )
 }
 
-pub fn infect_memory_only_with_hooks(
+pub fn infect_memory_only_with_hooks<'a>(
     env: &PathEnv,
-    hosts: &[MemoryHost],
+    hosts: &[MemoryHost<'a>],
     dry_run: bool,
     policy: RevocationPolicy,
     hooks: &OperationHooks<'_>,
-) -> Result<MemoryInfectReport> {
+) -> Result<MemoryInfectReport<'a>> {
     // Fail closed immediately if existing HOME-scoped state file is corrupt / unsupported.
     let _ = load_state_readonly(&env.home, env.xdg_state_home())?;
 
@@ -571,20 +558,20 @@ pub fn infect_memory_only_with_hooks(
 /// `(host, resolved_real_path, entry)` checked under the per-file lock.
 /// Never clears revocation, never installs into a destination without a ledger
 /// row (e.g. a different `CLAUDE_CONFIG_DIR`), and never creates files.
-pub fn repair_memory_only(
+pub fn repair_memory_only<'a>(
     env: &PathEnv,
-    hosts: &[MemoryHost],
+    hosts: &[MemoryHost<'a>],
     dry_run: bool,
-) -> Result<MemoryInfectReport> {
+) -> Result<MemoryInfectReport<'a>> {
     repair_memory_only_with_hooks(env, hosts, dry_run, &OperationHooks::default())
 }
 
-pub fn repair_memory_only_with_hooks(
+pub fn repair_memory_only_with_hooks<'a>(
     env: &PathEnv,
-    hosts: &[MemoryHost],
+    hosts: &[MemoryHost<'a>],
     dry_run: bool,
     hooks: &OperationHooks<'_>,
-) -> Result<MemoryInfectReport> {
+) -> Result<MemoryInfectReport<'a>> {
     let _ = load_state_readonly(&env.home, env.xdg_state_home())?;
 
     let mut results = Vec::with_capacity(hosts.len());
@@ -610,34 +597,25 @@ fn find_slot_ledger_entry(
     host: MemoryHost,
     real_path_str: &str,
 ) -> Option<LedgerEntry> {
-    match host {
-        MemoryHost::OpenCode => state.find_opencode_slot_entry(real_path_str).cloned(),
+    match host.verify_format() {
+        VerifySlotFormat::OpencodeJson => state.find_opencode_slot_entry(real_path_str).cloned(),
         _ => state
             .find_entry(host.as_str(), real_path_str, host.block_id())
             .cloned(),
     }
 }
 
-fn infect_one_host(
+fn infect_one_host<'a>(
     env: &PathEnv,
-    host: MemoryHost,
+    host: MemoryHost<'a>,
     dry_run: bool,
     repair_only: bool,
     policy: RevocationPolicy,
     hooks: &OperationHooks<'_>,
-) -> MemoryInfectHostResult {
+) -> MemoryInfectHostResult<'a> {
     let slot_path = host.resolve_slot_path(env);
 
-    // Decision D15 (Triage #6): Codex memory is out of v1 — never write.
-    if !host.is_supported_v1() {
-        return MemoryInfectHostResult {
-            host,
-            path: slot_path,
-            outcome: MemoryInfectOutcome::Unsupported(CODEX_UNSUPPORTED_REASON.to_string()),
-        };
-    }
-
-    if !repair_only && !host.is_present(env) {
+    if !host.is_present(env) {
         return MemoryInfectHostResult {
             host,
             path: slot_path,
@@ -857,8 +835,8 @@ fn infect_one_host(
         expected_existing,
     };
 
-    let outcome = match host.format() {
-        SlotFormat::Markdown => apply_markdown_infect(
+    let outcome = match host.verify_format() {
+        VerifySlotFormat::Markdown => apply_markdown_infect(
             env,
             host,
             &real_path,
@@ -872,7 +850,7 @@ fn infect_one_host(
             effective_policy,
             hooks,
         ),
-        SlotFormat::OpencodeJson => apply_opencode_infect(
+        VerifySlotFormat::OpencodeJson => apply_opencode_infect(
             env,
             host,
             &real_path,
@@ -886,13 +864,29 @@ fn infect_one_host(
             effective_policy,
             hooks,
         ),
-        SlotFormat::KimiYaml => MemoryInfectOutcome::Refused("unsupported format".into()),
     };
 
     MemoryInfectHostResult {
         host,
         path: slot_path,
         outcome,
+    }
+}
+
+fn inspect_markdown_slot(host: MemoryHost, raw: &str) -> Result<span::MarkdownInspection> {
+    if host.format() == SlotFormat::KimiYaml {
+        span::inspect_kimi(raw)
+    } else {
+        inspect_markdown(raw)
+    }
+}
+
+fn desired_markdown_entry(host: MemoryHost, env: &PathEnv, raw: &str, start: usize) -> String {
+    let entry = render_memory_markdown_entry(&render_memory_only_pointer_body_for_env(env));
+    if host.format() == SlotFormat::KimiYaml {
+        span::indent_kimi_entry(raw, start, &entry)
+    } else {
+        entry
     }
 }
 
@@ -958,12 +952,10 @@ fn dry_run_infect_host(
         )));
     }
 
-    match host.format() {
-        SlotFormat::Markdown => {
-            let desired =
-                render_memory_markdown_entry(&render_memory_only_pointer_body_for_env(env));
+    match host.verify_format() {
+        VerifySlotFormat::Markdown => {
             if let Some(raw) = orig_text.as_deref() {
-                let insp = inspect_markdown(raw)?;
+                let insp = inspect_markdown_slot(host, raw)?;
                 if insp.legacy_span.is_some() && existing_ledger.is_none() {
                     return Ok(MemoryInfectOutcome::Conflict(
                         "unmanaged legacy infect block present".into(),
@@ -981,7 +973,7 @@ fn dry_run_infect_host(
                             if let Some(reason) = detect_markdown_relocation(raw, (s, e), le) {
                                 return Ok(MemoryInfectOutcome::Conflict(reason));
                             }
-                            if found == desired {
+                            if found == desired_markdown_entry(host, env, raw, s) {
                                 return Ok(MemoryInfectOutcome::Unchanged);
                             }
                             return Ok(MemoryInfectOutcome::DryRun);
@@ -1008,9 +1000,17 @@ fn dry_run_infect_host(
                     }
                 }
             }
+            if host.format() == SlotFormat::KimiYaml {
+                let raw = orig_text.as_deref().unwrap_or("");
+                if inspect_markdown(raw)?.memory_span.is_none() {
+                    let entry =
+                        render_memory_markdown_entry(&render_memory_only_pointer_body_for_env(env));
+                    span::plan_kimi_insert(raw, &entry)?;
+                }
+            }
             Ok(MemoryInfectOutcome::DryRun)
         }
-        SlotFormat::OpencodeJson => {
+        VerifySlotFormat::OpencodeJson => {
             let desired_instr = resolved_memory_instructions_path(env);
             let desired_val = desired_instr.to_string_lossy().to_string();
             let desired_json = serde_json::to_string(&desired_val)?;
@@ -1080,7 +1080,6 @@ fn dry_run_infect_host(
             }
             Ok(MemoryInfectOutcome::DryRun)
         }
-        SlotFormat::KimiYaml => Ok(MemoryInfectOutcome::Refused("unsupported format".into())),
     }
 }
 
@@ -1109,11 +1108,8 @@ fn apply_markdown_infect(
     policy: RevocationPolicy,
     hooks: &OperationHooks<'_>,
 ) -> MemoryInfectOutcome {
-    let desired_entry = render_memory_markdown_entry(&render_memory_only_pointer_body_for_env(env));
-    let desired_sha = sha256_hex(desired_entry.as_bytes());
-
     if let Some(raw) = orig_text {
-        let insp = match inspect_markdown(raw) {
+        let insp = match inspect_markdown_slot(host, raw) {
             Ok(i) => i,
             Err(e) => return MemoryInfectOutcome::Refused(e.to_string()),
         };
@@ -1144,6 +1140,8 @@ fn apply_markdown_infect(
                         }
                         return MemoryInfectOutcome::Conflict(reason);
                     }
+                    let desired_entry = desired_markdown_entry(host, env, raw, s);
+                    let desired_sha = sha256_hex(desired_entry.as_bytes());
                     if found == desired_entry {
                         if policy == RevocationPolicy::ExplicitUserOptIn {
                             if let Err(err) = mutate_state(&env.home, env.xdg_state_home(), |st| {
@@ -1211,7 +1209,15 @@ fn apply_markdown_infect(
     // Fresh insertion (or repair re-inserting a stripped block into an existing file).
     let base = orig_text.unwrap_or("");
     let pre_sha = orig_text.map(|s| sha256_hex(s.as_bytes()));
-    let plan = plan_markdown_insert(base, &desired_entry);
+    let desired_entry = render_memory_markdown_entry(&render_memory_only_pointer_body_for_env(env));
+    let plan = if host.format() == SlotFormat::KimiYaml {
+        match span::plan_kimi_insert(base, &desired_entry) {
+            Ok(plan) => plan,
+            Err(e) => return MemoryInfectOutcome::Refused(e.to_string()),
+        }
+    } else {
+        plan_markdown_insert(base, &desired_entry)
+    };
     let post_sha = sha256_hex(plan.post_text.as_bytes());
     let new_entry = LedgerEntry {
         host: host.as_str().to_string(),
@@ -1309,7 +1315,7 @@ fn ensure_opencode_instruction_file(
     }
     let real_path_str = locked_real_path.to_string_lossy().to_string();
 
-    if let Err(err) = reconcile_pending_op(env, MemoryHost::OpenCode, &real_path_str) {
+    if let Err(err) = reconcile_pending_op(env, MemoryHost::OPENCODE, &real_path_str) {
         return Err(match err {
             ReconcileError::Conflict(m) => InstructionFileError::Conflict(m),
             ReconcileError::Refused(m) => InstructionFileError::Refused(m),
@@ -1320,7 +1326,7 @@ fn ensure_opencode_instruction_file(
         .map_err(|e| InstructionFileError::Refused(e.to_string()))?;
     let existing_ledger = state
         .find_entry(
-            MemoryHost::OpenCode.as_str(),
+            MemoryHost::OPENCODE.as_str(),
             &real_path_str,
             MEMORY_INSTRUCTIONS_FILE_BLOCK_ID,
         )
@@ -1356,7 +1362,7 @@ fn ensure_opencode_instruction_file(
                 Some(_) => {
                     let _ = mutate_state(&env.home, env.xdg_state_home(), |st| {
                         st.mark_entry_conflict(
-                            MemoryHost::OpenCode.as_str(),
+                            MemoryHost::OPENCODE.as_str(),
                             &real_path_str,
                             MEMORY_INSTRUCTIONS_FILE_BLOCK_ID,
                         );
@@ -1387,7 +1393,7 @@ fn ensure_opencode_instruction_file(
     };
 
     let entry = LedgerEntry {
-        host: MemoryHost::OpenCode.as_str().to_string(),
+        host: MemoryHost::OPENCODE.as_str().to_string(),
         resolved_real_path: real_path_str.clone(),
         block_id: MEMORY_INSTRUCTIONS_FILE_BLOCK_ID.to_string(),
         created_file,
@@ -1416,7 +1422,7 @@ fn ensure_opencode_instruction_file(
     let op_id = next_op_id();
     let pending = PendingOp {
         op_id: op_id.clone(),
-        host: MemoryHost::OpenCode.as_str().to_string(),
+        host: MemoryHost::OPENCODE.as_str().to_string(),
         resolved_real_path: real_path_str.clone(),
         block_id: MEMORY_INSTRUCTIONS_FILE_BLOCK_ID.to_string(),
         action,
@@ -1433,7 +1439,7 @@ fn ensure_opencode_instruction_file(
     })
     .map_err(|e| InstructionFileError::Refused(e.to_string()))?;
 
-    if let Err(e) = stage_atomic_temp_file(&tmp_path, desired_body.as_bytes(), file_mode) {
+    if let Err(e) = safe_fs::stage_instruction_file(&tmp_path, desired_body.as_bytes(), file_mode) {
         let _ = mutate_state(&env.home, env.xdg_state_home(), |st| {
             st.clear_pending_op(&op_id);
             Ok(())
@@ -1476,13 +1482,13 @@ fn cleanup_unreferenced_instruction_file(
     env: &PathEnv,
     instr_real_path_str: &str,
     hooks: &OperationHooks<'_>,
-) -> Option<MemoryUninfectHostResult> {
+) -> Option<MemoryUninfectHostResult<'static>> {
     let instr_path = PathBuf::from(instr_real_path_str);
     let state = match load_state_readonly(&env.home, env.xdg_state_home()) {
         Ok(s) => s,
         Err(e) => {
             return Some(MemoryUninfectHostResult {
-                host: MemoryHost::OpenCode,
+                host: MemoryHost::OPENCODE,
                 path: instr_path,
                 revoked: true,
                 residual_wiring: Vec::new(),
@@ -1494,16 +1500,16 @@ fn cleanup_unreferenced_instruction_file(
         return None;
     }
     state.find_entry(
-        MemoryHost::OpenCode.as_str(),
+        MemoryHost::OPENCODE.as_str(),
         instr_real_path_str,
         MEMORY_INSTRUCTIONS_FILE_BLOCK_ID,
     )?;
 
-    let scope = match MemoryHost::OpenCode.scope_for_recorded_destination(env, &instr_path) {
+    let scope = match MemoryHost::OPENCODE.scope_for_recorded_destination(env, &instr_path) {
         Ok(s) => s,
         Err(e) => {
             return Some(MemoryUninfectHostResult {
-                host: MemoryHost::OpenCode,
+                host: MemoryHost::OPENCODE,
                 path: instr_path,
                 revoked: true,
                 residual_wiring: Vec::new(),
@@ -1517,7 +1523,7 @@ fn cleanup_unreferenced_instruction_file(
         Ok(l) => l,
         Err(e) => {
             return Some(MemoryUninfectHostResult {
-                host: MemoryHost::OpenCode,
+                host: MemoryHost::OPENCODE,
                 path: instr_path,
                 revoked: true,
                 residual_wiring: Vec::new(),
@@ -1526,13 +1532,13 @@ fn cleanup_unreferenced_instruction_file(
         }
     };
 
-    if let Err(err) = reconcile_pending_op(env, MemoryHost::OpenCode, instr_real_path_str) {
+    if let Err(err) = reconcile_pending_op(env, MemoryHost::OPENCODE, instr_real_path_str) {
         let outcome = match err {
             ReconcileError::Conflict(m) => MemoryUninfectOutcome::Conflict(m),
             ReconcileError::Refused(m) => MemoryUninfectOutcome::Refused(m),
         };
         return Some(MemoryUninfectHostResult {
-            host: MemoryHost::OpenCode,
+            host: MemoryHost::OPENCODE,
             path: instr_path,
             revoked: true,
             residual_wiring: Vec::new(),
@@ -1545,7 +1551,7 @@ fn cleanup_unreferenced_instruction_file(
         Ok(s) => s,
         Err(e) => {
             return Some(MemoryUninfectHostResult {
-                host: MemoryHost::OpenCode,
+                host: MemoryHost::OPENCODE,
                 path: instr_path,
                 revoked: true,
                 residual_wiring: Vec::new(),
@@ -1558,7 +1564,7 @@ fn cleanup_unreferenced_instruction_file(
     }
     let entry = fresh_state
         .find_entry(
-            MemoryHost::OpenCode.as_str(),
+            MemoryHost::OPENCODE.as_str(),
             instr_real_path_str,
             MEMORY_INSTRUCTIONS_FILE_BLOCK_ID,
         )
@@ -1568,7 +1574,7 @@ fn cleanup_unreferenced_instruction_file(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let _ = mutate_state(&env.home, env.xdg_state_home(), |st| {
                 st.remove_entry(
-                    MemoryHost::OpenCode.as_str(),
+                    MemoryHost::OPENCODE.as_str(),
                     instr_real_path_str,
                     MEMORY_INSTRUCTIONS_FILE_BLOCK_ID,
                 );
@@ -1578,7 +1584,7 @@ fn cleanup_unreferenced_instruction_file(
         }
         Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_file() => {
             return Some(MemoryUninfectHostResult {
-                host: MemoryHost::OpenCode,
+                host: MemoryHost::OPENCODE,
                 path: instr_path,
                 revoked: true,
                 residual_wiring: Vec::new(),
@@ -1590,7 +1596,7 @@ fn cleanup_unreferenced_instruction_file(
         }
         Err(e) => {
             return Some(MemoryUninfectHostResult {
-                host: MemoryHost::OpenCode,
+                host: MemoryHost::OPENCODE,
                 path: instr_path,
                 revoked: true,
                 residual_wiring: Vec::new(),
@@ -1604,7 +1610,7 @@ fn cleanup_unreferenced_instruction_file(
         Ok(v) => v,
         Err(e) => {
             return Some(MemoryUninfectHostResult {
-                host: MemoryHost::OpenCode,
+                host: MemoryHost::OPENCODE,
                 path: instr_path,
                 revoked: true,
                 residual_wiring: Vec::new(),
@@ -1616,14 +1622,14 @@ fn cleanup_unreferenced_instruction_file(
     if cur_sha != entry.post_write_file_sha256 || !entry.created_file {
         let _ = mutate_state(&env.home, env.xdg_state_home(), |st| {
             st.mark_entry_conflict(
-                MemoryHost::OpenCode.as_str(),
+                MemoryHost::OPENCODE.as_str(),
                 instr_real_path_str,
                 MEMORY_INSTRUCTIONS_FILE_BLOCK_ID,
             );
             Ok(())
         });
         return Some(MemoryUninfectHostResult {
-            host: MemoryHost::OpenCode,
+            host: MemoryHost::OPENCODE,
             path: instr_path,
             revoked: true,
             residual_wiring: Vec::new(),
@@ -1643,7 +1649,7 @@ fn cleanup_unreferenced_instruction_file(
     let op_id = next_op_id();
     let pending = PendingOp {
         op_id: op_id.clone(),
-        host: MemoryHost::OpenCode.as_str().to_string(),
+        host: MemoryHost::OPENCODE.as_str().to_string(),
         resolved_real_path: instr_real_path_str.to_string(),
         block_id: MEMORY_INSTRUCTIONS_FILE_BLOCK_ID.to_string(),
         action: PendingAction::Undo,
@@ -1659,7 +1665,7 @@ fn cleanup_unreferenced_instruction_file(
         Ok(())
     }) {
         return Some(MemoryUninfectHostResult {
-            host: MemoryHost::OpenCode,
+            host: MemoryHost::OPENCODE,
             path: instr_path,
             revoked: true,
             residual_wiring: Vec::new(),
@@ -1673,7 +1679,7 @@ fn cleanup_unreferenced_instruction_file(
             Ok(())
         });
         return Some(MemoryUninfectHostResult {
-            host: MemoryHost::OpenCode,
+            host: MemoryHost::OPENCODE,
             path: instr_path,
             revoked: true,
             residual_wiring: Vec::new(),
@@ -1684,7 +1690,7 @@ fn cleanup_unreferenced_instruction_file(
     let _ = mutate_state(&env.home, env.xdg_state_home(), |st| {
         st.clear_pending_op(&op_id);
         st.remove_entry(
-            MemoryHost::OpenCode.as_str(),
+            MemoryHost::OPENCODE.as_str(),
             instr_real_path_str,
             MEMORY_INSTRUCTIONS_FILE_BLOCK_ID,
         );
@@ -2003,7 +2009,7 @@ fn commit_file_write(
         return MemoryInfectOutcome::Refused("simulated crash before staging temp file".into());
     }
 
-    if let Err(e) = stage_atomic_temp_file(&tmp_path, post_text.as_bytes(), file_mode) {
+    if let Err(e) = safe_fs::stage_slot_file(host, &tmp_path, post_text.as_bytes(), file_mode) {
         let _ = mutate_state(&env.home, env.xdg_state_home(), |st| {
             st.clear_pending_op(&op_id);
             Ok(())
@@ -2057,7 +2063,9 @@ fn commit_file_write(
         }
         // When migrating an OpenCode CW-4.1 tagged-prose ledger entry to the
         // new path-entry block ID, drop the legacy row atomically in the same write.
-        if host == MemoryHost::OpenCode && ledger_entry.block_id == MEMORY_OPENCODE_BLOCK_ID {
+        if host.format() == SlotFormat::OpencodeJson
+            && ledger_entry.block_id == MEMORY_OPENCODE_BLOCK_ID
+        {
             st.remove_entry(
                 host.as_str(),
                 real_path_str,
@@ -2081,20 +2089,20 @@ fn commit_file_write(
 // 2. Confined memory-only uninfect (durable revocation + ownership-safe undo)
 // ───────────────────────────────────────────────────────────────────────────
 
-pub fn uninfect_memory_only(
+pub fn uninfect_memory_only<'a>(
     env: &PathEnv,
-    hosts: &[MemoryHost],
+    hosts: &[MemoryHost<'a>],
     dry_run: bool,
-) -> Result<MemoryUninfectReport> {
+) -> Result<MemoryUninfectReport<'a>> {
     uninfect_memory_only_with_hooks(env, hosts, dry_run, &OperationHooks::default())
 }
 
-pub fn uninfect_memory_only_with_hooks(
+pub fn uninfect_memory_only_with_hooks<'a>(
     env: &PathEnv,
-    hosts: &[MemoryHost],
+    hosts: &[MemoryHost<'a>],
     dry_run: bool,
     hooks: &OperationHooks<'_>,
-) -> Result<MemoryUninfectReport> {
+) -> Result<MemoryUninfectReport<'a>> {
     let initial_state = load_state_readonly(&env.home, env.xdg_state_home())?;
 
     let mut results = Vec::new();
@@ -2159,7 +2167,7 @@ pub fn uninfect_memory_only_with_hooks(
 
         // Triage #6 (OpenCode): delete generated `$MAKAKOO_HOME/bootstrap/memory-instructions.md`
         // only when no host ledger entry still references it.
-        if host == MemoryHost::OpenCode && !dry_run {
+        if host.format() == SlotFormat::OpencodeJson && !dry_run {
             if let Ok(fresh_state) = load_state_readonly(&env.home, env.xdg_state_home()) {
                 let instr_files: Vec<String> = fresh_state
                     .entries_for_host(host.as_str())
@@ -2187,14 +2195,14 @@ fn persist_revocation(env: &PathEnv, host: MemoryHost) -> Result<()> {
     })
 }
 
-fn uninfect_one_destination(
+fn uninfect_one_destination<'a>(
     env: &PathEnv,
-    host: MemoryHost,
+    host: MemoryHost<'a>,
     target_path: &Path,
     is_recorded_dest: bool,
     dry_run: bool,
     hooks: &OperationHooks<'_>,
-) -> MemoryUninfectHostResult {
+) -> MemoryUninfectHostResult<'a> {
     let slot_path = target_path.to_path_buf();
 
     // For recorded destinations (e.g. a prior `CLAUDE_CONFIG_DIR=A`), reject
@@ -2390,8 +2398,8 @@ fn uninfect_one_destination(
                     let desired_instr = resolved_memory_instructions_path(env)
                         .to_string_lossy()
                         .to_string();
-                    let has_unmanaged = match host.format() {
-                        SlotFormat::Markdown => match inspect_markdown(&raw) {
+                    let has_unmanaged = match host.verify_format() {
+                        VerifySlotFormat::Markdown => match inspect_markdown_slot(host, &raw) {
                             Ok(i) => i.memory_span.is_some() || i.legacy_span.is_some(),
                             Err(e) => {
                                 return MemoryUninfectHostResult {
@@ -2403,7 +2411,7 @@ fn uninfect_one_destination(
                                 }
                             }
                         },
-                        SlotFormat::OpencodeJson => {
+                        VerifySlotFormat::OpencodeJson => {
                             match inspect_opencode_json_with_targets(
                                 &raw,
                                 &[desired_instr.as_str()],
@@ -2420,7 +2428,6 @@ fn uninfect_one_destination(
                                 }
                             }
                         }
-                        SlotFormat::KimiYaml => false,
                     };
                     if has_unmanaged {
                         return MemoryUninfectHostResult {
@@ -2772,12 +2779,12 @@ fn uninfect_one_destination(
     }
 }
 
-fn dry_run_uninfect_host(
+fn dry_run_uninfect_host<'a>(
     env: &PathEnv,
-    host: MemoryHost,
+    host: MemoryHost<'a>,
     slot_path: &Path,
     initial_target: &SafeTarget,
-) -> MemoryUninfectHostResult {
+) -> MemoryUninfectHostResult<'a> {
     let state = match load_state_readonly(&env.home, env.xdg_state_home()) {
         Ok(s) => s,
         Err(e) => {
@@ -2838,8 +2845,8 @@ fn dry_run_uninfect_host(
             let desired_instr = resolved_memory_instructions_path(env)
                 .to_string_lossy()
                 .to_string();
-            let has_unmanaged = match host.format() {
-                SlotFormat::Markdown => match inspect_markdown(raw) {
+            let has_unmanaged = match host.verify_format() {
+                VerifySlotFormat::Markdown => match inspect_markdown_slot(host, raw) {
                     Ok(i) => i.memory_span.is_some() || i.legacy_span.is_some(),
                     Err(e) => {
                         return MemoryUninfectHostResult {
@@ -2851,7 +2858,7 @@ fn dry_run_uninfect_host(
                         }
                     }
                 },
-                SlotFormat::OpencodeJson => {
+                VerifySlotFormat::OpencodeJson => {
                     match inspect_opencode_json_with_targets(raw, &[desired_instr.as_str()]) {
                         Ok(i) => i.memory_elem_idx.is_some() || i.legacy_elem_idx.is_some(),
                         Err(e) => {
@@ -2865,7 +2872,6 @@ fn dry_run_uninfect_host(
                         }
                     }
                 }
-                SlotFormat::KimiYaml => false,
             };
             if has_unmanaged {
                 return MemoryUninfectHostResult {
@@ -2905,10 +2911,20 @@ fn dry_run_uninfect_host(
 }
 
 fn compute_undo_plan(host: MemoryHost, current: &str, entry: &LedgerEntry) -> Result<UndoPlan> {
-    match host.format() {
-        SlotFormat::Markdown => plan_markdown_undo(current, entry),
-        SlotFormat::OpencodeJson => plan_opencode_undo(current, entry),
-        SlotFormat::KimiYaml => bail!("unsupported format for memory-only undo"),
+    match host.verify_format() {
+        VerifySlotFormat::Markdown => {
+            if host.format() == SlotFormat::KimiYaml {
+                span::inspect_kimi(current)?;
+            }
+            let plan = plan_markdown_undo(current, entry)?;
+            if host.format() == SlotFormat::KimiYaml {
+                if let UndoPlan::Write(restored) = &plan {
+                    span::inspect_kimi(restored)?;
+                }
+            }
+            Ok(plan)
+        }
+        VerifySlotFormat::OpencodeJson => plan_opencode_undo(current, entry),
     }
 }
 
@@ -2984,7 +3000,7 @@ pub fn verify_one_host(
     let present = host.is_present(env);
     let revoked = state.is_revoked(host.as_str());
     let block_id = host.block_id().to_string();
-    let desired_instr_str = if host == MemoryHost::OpenCode {
+    let desired_instr_str = if host.format() == SlotFormat::OpencodeJson {
         Some(
             resolved_memory_instructions_path(env)
                 .to_string_lossy()
@@ -2996,6 +3012,16 @@ pub fn verify_one_host(
     let memory_paths = resolved_memory_paths(env);
     let persists_after_disconnect = resolved_persists_after_disconnect(env);
 
+    let legacy_codex = host.as_str() == "codex" && {
+        let old_path = canonicalize_best_effort(&env.home.join("AGENTS.md"));
+        state
+            .find_entry("codex", &old_path.to_string_lossy(), host.block_id())
+            .is_some()
+            && read_utf8_regular(&old_path)
+                .ok()
+                .and_then(|raw| inspect_markdown(&raw).ok())
+                .is_some_and(|inspection| inspection.memory_span.is_some())
+    };
     let build = |status: VerifyStatus,
                  resolved_slot: String,
                  up_to_date: bool,
@@ -3013,48 +3039,12 @@ pub fn verify_one_host(
         memory_paths: memory_paths.clone(),
         installed_memory_paths,
         persists_after_disconnect: persists_after_disconnect.clone(),
-        legacy_block_present,
+        legacy_block_present: legacy_block_present || legacy_codex,
         residual_wiring,
         reason,
         path: path_str.clone(),
         revoked,
     };
-
-    // Decision D15 (Triage #6): Codex memory is unsupported in v1. Still report
-    // `legacyBlockPresent` when an owned CW-4.1 block remains on disk.
-    if !host.is_supported_v1() {
-        let mut legacy_block_present = false;
-        let mut slot_raw_for_residual: Option<String> = None;
-        for le in state.entries_for_host(host.as_str()) {
-            let p = Path::new(&le.resolved_real_path);
-            if let Ok(raw) = read_utf8_regular(p) {
-                if inspect_markdown(&raw)
-                    .map(|i| i.memory_span.is_some())
-                    .unwrap_or(false)
-                {
-                    legacy_block_present = true;
-                }
-                if slot_raw_for_residual.is_none() {
-                    slot_raw_for_residual = Some(raw);
-                }
-            }
-        }
-        if slot_raw_for_residual.is_none() {
-            if let Ok(raw) = read_utf8_regular(&slot_path) {
-                slot_raw_for_residual = Some(raw);
-            }
-        }
-        let residual = detect_residual_wiring(env, host, slot_raw_for_residual.as_deref());
-        return build(
-            VerifyStatus::Unsupported,
-            best_effort_slot_path,
-            false,
-            None,
-            legacy_block_present,
-            residual,
-            Some(CODEX_UNSUPPORTED_REASON.to_string()),
-        );
-    }
 
     let approved_scope = match host.approved_scope(env) {
         Ok(s) => s,
@@ -3189,8 +3179,8 @@ pub fn verify_one_host(
     let owned_oc_str = effective_ledger
         .as_ref()
         .and_then(|le| decode_opencode_entry_string(&le.entry_bytes));
-    let (found_memory_slice, md_span, oc_insp, has_legacy) = match host.format() {
-        SlotFormat::Markdown => match inspect_markdown(&raw) {
+    let (found_memory_slice, md_span, oc_insp, has_legacy) = match host.verify_format() {
+        VerifySlotFormat::Markdown => match inspect_markdown_slot(host, &raw) {
             Ok(i) => (
                 i.memory_span.map(|(s, e)| &raw[s..e]),
                 i.memory_span,
@@ -3209,7 +3199,7 @@ pub fn verify_one_host(
                 );
             }
         },
-        SlotFormat::OpencodeJson => {
+        VerifySlotFormat::OpencodeJson => {
             let mut targets: Vec<&str> = Vec::new();
             if let Some(ref d) = desired_instr_str {
                 targets.push(d.as_str());
@@ -3241,17 +3231,6 @@ pub fn verify_one_host(
                     );
                 }
             }
-        }
-        SlotFormat::KimiYaml => {
-            return build(
-                VerifyStatus::Refused,
-                real_path_str,
-                false,
-                None,
-                false,
-                residual_wiring,
-                Some("unsupported format".into()),
-            );
         }
     };
 
@@ -3289,14 +3268,13 @@ pub fn verify_one_host(
         match found_memory_slice {
             Some(slice) if sha256_hex(slice.as_bytes()) == le.entry_sha256 => {
                 // Also verify the block was not relocated.
-                let relocated = match host.format() {
-                    SlotFormat::Markdown => {
+                let relocated = match host.verify_format() {
+                    VerifySlotFormat::Markdown => {
                         md_span.and_then(|sp| detect_markdown_relocation(&raw, sp, le))
                     }
-                    SlotFormat::OpencodeJson => oc_insp
+                    VerifySlotFormat::OpencodeJson => oc_insp
                         .as_ref()
                         .and_then(|insp| detect_opencode_relocation(&raw, insp, le)),
-                    SlotFormat::KimiYaml => None,
                 };
                 if let Some(reason) = relocated {
                     return build(
@@ -3314,12 +3292,11 @@ pub fn verify_one_host(
                 // currently desired pointer; distinguish installedMemoryPaths
                 // from proposed memoryPaths and never report upToDate/clean
                 // when they differ.
-                match host.format() {
-                    SlotFormat::Markdown => {
-                        let desired_entry = render_memory_markdown_entry(
-                            &render_memory_only_pointer_body_for_env(env),
-                        );
-                        let is_up_to_date = slice == desired_entry;
+                match host.verify_format() {
+                    VerifySlotFormat::Markdown => {
+                        let is_up_to_date = md_span.is_some_and(|(start, _)| {
+                            slice == desired_markdown_entry(host, env, &raw, start)
+                        });
                         let installed_paths = canonicalized_extracted_paths(slice).or_else(|| {
                             if is_up_to_date {
                                 Some(memory_paths.clone())
@@ -3344,7 +3321,7 @@ pub fn verify_one_host(
                             },
                         )
                     }
-                    SlotFormat::OpencodeJson => {
+                    VerifySlotFormat::OpencodeJson => {
                         if oc_insp
                             .as_ref()
                             .is_some_and(|i| i.memory_elem_is_legacy_tag)
@@ -3509,15 +3486,6 @@ pub fn verify_one_host(
                             },
                         )
                     }
-                    SlotFormat::KimiYaml => build(
-                        VerifyStatus::Refused,
-                        real_path_str,
-                        false,
-                        None,
-                        false,
-                        residual_wiring,
-                        Some("unsupported format".into()),
-                    ),
                 }
             }
             Some(_) => build(
@@ -3610,20 +3578,26 @@ pub fn verify_one_host(
 fn detect_residual_wiring(env: &PathEnv, host: MemoryHost, slot_raw: Option<&str>) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(raw) = slot_raw {
-        let has_legacy = match host.format() {
-            SlotFormat::Markdown => inspect_markdown(raw)
+        let has_legacy = match host.verify_format() {
+            VerifySlotFormat::Markdown => inspect_markdown(raw)
                 .map(|i| i.legacy_span.is_some())
                 .unwrap_or_else(|_| raw.contains("harvey:infect-global")),
-            SlotFormat::OpencodeJson => inspect_opencode_json(raw)
+            VerifySlotFormat::OpencodeJson => inspect_opencode_json(raw)
                 .map(|i| i.legacy_elem_idx.is_some())
                 .unwrap_or(false),
-            SlotFormat::KimiYaml => false,
         };
         if has_legacy {
             out.push("legacy-bootstrap-present".to_string());
         }
     }
-    if host == MemoryHost::Codex {
+    if host.as_str() == "codex" {
+        // Full infect and older installations can still have wiring in ~/AGENTS.md.
+        if !out.iter().any(|label| label == "legacy-bootstrap-present")
+            && read_utf8_regular(&env.home.join("AGENTS.md"))
+                .is_ok_and(|raw| raw.contains("harvey:infect-global"))
+        {
+            out.push("legacy-bootstrap-present".to_string());
+        }
         let cfg = MemoryHost::codex_config_toml_path(env);
         if let Ok(bytes) = read_regular_file_bytes(&cfg) {
             if let Ok(text) = std::str::from_utf8(&bytes) {
@@ -3745,7 +3719,7 @@ fn reconcile_pending_op(
                 }
                 PendingAction::Install | PendingAction::Update => {
                     if let Some(entry) = op.pending_entry.clone() {
-                        if entry.host == MemoryHost::OpenCode.as_str()
+                        if entry.host == MemoryHost::OPENCODE.as_str()
                             && entry.block_id == MEMORY_OPENCODE_BLOCK_ID
                         {
                             st.remove_entry(
@@ -3807,13 +3781,13 @@ mod tests {
         let claude_md = env.home.join(".claude/CLAUDE.md");
         fs::write(&claude_md, "# Original\n").unwrap();
 
-        let r1 = infect_memory_only(&env, &[MemoryHost::Claude], false).unwrap();
+        let r1 = infect_memory_only(&env, &[MemoryHost::CLAUDE], false).unwrap();
         assert_eq!(r1.results[0].outcome, MemoryInfectOutcome::Installed);
         let real_path = fs::canonicalize(&claude_md).unwrap();
         let real_str = real_path.to_string_lossy().to_string();
         let saved_entry = load_state_readonly(&env.home, env.xdg_state_home())
             .unwrap()
-            .find_entry("claude", &real_str, MemoryHost::Claude.block_id())
+            .find_entry("claude", &real_str, MemoryHost::CLAUDE.block_id())
             .unwrap()
             .clone();
 
@@ -3825,7 +3799,7 @@ mod tests {
                 op_id: "op-corrupt-tmp".into(),
                 host: "claude".into(),
                 resolved_real_path: real_str.clone(),
-                block_id: MemoryHost::Claude.block_id().into(),
+                block_id: MemoryHost::CLAUDE.block_id().into(),
                 action: PendingAction::Install,
                 pre_write_file_sha256: saved_entry.pre_write_file_sha256.clone(),
                 target_post_write_file_sha256: Some(saved_entry.post_write_file_sha256.clone()),
@@ -3838,7 +3812,7 @@ mod tests {
         })
         .unwrap();
 
-        let err = reconcile_pending_op(&env, MemoryHost::Claude, &real_str);
+        let err = reconcile_pending_op(&env, MemoryHost::CLAUDE, &real_str);
         assert!(
             matches!(err, Err(ReconcileError::Refused(_))),
             "corrupt tmpPath must fail closed with Refused"
@@ -3859,7 +3833,7 @@ mod tests {
                 op_id: "op-post".into(),
                 host: "claude".into(),
                 resolved_real_path: real_str.clone(),
-                block_id: MemoryHost::Claude.block_id().into(),
+                block_id: MemoryHost::CLAUDE.block_id().into(),
                 action: PendingAction::Install,
                 pre_write_file_sha256: saved_entry.pre_write_file_sha256.clone(),
                 target_post_write_file_sha256: Some(saved_entry.post_write_file_sha256.clone()),
@@ -3872,7 +3846,7 @@ mod tests {
         })
         .unwrap();
 
-        assert!(reconcile_pending_op(&env, MemoryHost::Claude, &real_str).is_ok());
+        assert!(reconcile_pending_op(&env, MemoryHost::CLAUDE, &real_str).is_ok());
         assert!(
             !valid_tmp.exists(),
             "validated sibling tmp file must be cleaned up"
@@ -3884,7 +3858,7 @@ mod tests {
             "crash recovery MUST NEVER clear an existing revocation"
         );
         assert!(st_after_post
-            .find_entry("claude", &real_str, MemoryHost::Claude.block_id())
+            .find_entry("claude", &real_str, MemoryHost::CLAUDE.block_id())
             .is_some());
 
         // 2. Pre-rename crash: disk matches pre_write_file_sha256.
@@ -3896,7 +3870,7 @@ mod tests {
                 op_id: "op-pre".into(),
                 host: "claude".into(),
                 resolved_real_path: real_str.clone(),
-                block_id: MemoryHost::Claude.block_id().into(),
+                block_id: MemoryHost::CLAUDE.block_id().into(),
                 action: PendingAction::Update,
                 pre_write_file_sha256: Some(cur_sha.clone()),
                 target_post_write_file_sha256: Some("0000".into()),
@@ -3908,7 +3882,7 @@ mod tests {
             Ok(())
         })
         .unwrap();
-        assert!(reconcile_pending_op(&env, MemoryHost::Claude, &real_str).is_ok());
+        assert!(reconcile_pending_op(&env, MemoryHost::CLAUDE, &real_str).is_ok());
         assert!(!valid_tmp2.exists());
         assert!(load_state_readonly(&env.home, env.xdg_state_home())
             .unwrap()
@@ -3922,7 +3896,7 @@ mod tests {
                 op_id: "op-div".into(),
                 host: "claude".into(),
                 resolved_real_path: real_str.clone(),
-                block_id: MemoryHost::Claude.block_id().into(),
+                block_id: MemoryHost::CLAUDE.block_id().into(),
                 action: PendingAction::Update,
                 pre_write_file_sha256: Some("1111".into()),
                 target_post_write_file_sha256: Some("2222".into()),
@@ -3935,14 +3909,14 @@ mod tests {
         })
         .unwrap();
         assert!(matches!(
-            reconcile_pending_op(&env, MemoryHost::Claude, &real_str),
+            reconcile_pending_op(&env, MemoryHost::CLAUDE, &real_str),
             Err(ReconcileError::Conflict(_))
         ));
         let st_div = load_state_readonly(&env.home, env.xdg_state_home()).unwrap();
         assert!(st_div.pending_ops.is_empty());
         assert_eq!(
             st_div
-                .find_entry("claude", &real_str, MemoryHost::Claude.block_id())
+                .find_entry("claude", &real_str, MemoryHost::CLAUDE.block_id())
                 .unwrap()
                 .state,
             LedgerEntryState::Conflict
@@ -3964,7 +3938,7 @@ mod tests {
         };
         let r_crash = infect_memory_only_with_hooks(
             &env,
-            &[MemoryHost::Claude],
+            &[MemoryHost::CLAUDE],
             false,
             RevocationPolicy::ExplicitUserOptIn,
             &crash_hooks,
@@ -3984,7 +3958,7 @@ mod tests {
 
         // Now user runs uninfect -> must reconcile first under lock, recover ownership,
         // remove the block byte-exact, and keep claude revoked!
-        let r_undo = uninfect_memory_only(&env, &[MemoryHost::Claude], false).unwrap();
+        let r_undo = uninfect_memory_only(&env, &[MemoryHost::CLAUDE], false).unwrap();
         assert_eq!(r_undo.results[0].outcome, MemoryUninfectOutcome::Removed);
         assert!(r_undo.results[0].revoked);
         assert_eq!(fs::read_to_string(&claude_md).unwrap(), "# Original\n");
@@ -4008,7 +3982,7 @@ mod tests {
         };
         let r = infect_memory_only_with_hooks(
             &env,
-            &[MemoryHost::Claude],
+            &[MemoryHost::CLAUDE],
             false,
             RevocationPolicy::ExplicitUserOptIn,
             &crash_hooks,
@@ -4047,7 +4021,7 @@ mod tests {
         };
         let r = infect_memory_only_with_hooks(
             &env,
-            &[MemoryHost::Claude],
+            &[MemoryHost::CLAUDE],
             false,
             RevocationPolicy::ExplicitUserOptIn,
             &hooks,
@@ -4078,7 +4052,7 @@ mod tests {
             };
             let r2 = infect_memory_only_with_hooks(
                 &env,
-                &[MemoryHost::Claude],
+                &[MemoryHost::CLAUDE],
                 false,
                 RevocationPolicy::ExplicitUserOptIn,
                 &hooks2,
@@ -4119,7 +4093,7 @@ mod tests {
         };
         let r = infect_memory_only_with_hooks(
             &env,
-            &[MemoryHost::Claude],
+            &[MemoryHost::CLAUDE],
             false,
             RevocationPolicy::ExplicitUserOptIn,
             &hooks,
@@ -4140,7 +4114,7 @@ mod tests {
         let (_tmp, env) = make_isolated_env();
         fs::create_dir_all(env.home.join(".claude")).unwrap();
         fs::write(env.home.join(".claude/CLAUDE.md"), "# User\n").unwrap();
-        let r1 = infect_memory_only(&env, &[MemoryHost::Claude], false).unwrap();
+        let r1 = infect_memory_only(&env, &[MemoryHost::CLAUDE], false).unwrap();
         assert_eq!(r1.results[0].outcome, MemoryInfectOutcome::Installed);
 
         let hooks = OperationHooks {
@@ -4148,7 +4122,7 @@ mod tests {
             ..Default::default()
         };
         let r2 =
-            uninfect_memory_only_with_hooks(&env, &[MemoryHost::Claude], false, &hooks).unwrap();
+            uninfect_memory_only_with_hooks(&env, &[MemoryHost::CLAUDE], false, &hooks).unwrap();
         assert!(r2.has_failures());
         assert!(matches!(
             r2.results[0].outcome,
@@ -4162,7 +4136,7 @@ mod tests {
         let (_tmp, env) = make_isolated_env();
         fs::create_dir_all(env.home.join(".claude")).unwrap();
         fs::write(env.home.join(".claude/CLAUDE.md"), "# User\n").unwrap();
-        infect_memory_only(&env, &[MemoryHost::Claude], false).unwrap();
+        infect_memory_only(&env, &[MemoryHost::CLAUDE], false).unwrap();
 
         mutate_state(&env.home, env.xdg_state_home(), |st| {
             st.set_revoked("claude", "uninfect-failed-earlier");
@@ -4170,7 +4144,7 @@ mod tests {
         })
         .unwrap();
 
-        let report = verify_memory_only(&env, &[MemoryHost::Claude]).unwrap();
+        let report = verify_memory_only(&env, &[MemoryHost::CLAUDE]).unwrap();
         assert!(
             !report.clean,
             "revoked host with remaining block must not be clean"
@@ -4185,7 +4159,7 @@ mod tests {
         let (_tmp, env) = make_isolated_env();
         fs::create_dir_all(env.home.join(".claude")).unwrap();
         fs::write(env.home.join(".claude/CLAUDE.md"), "# User\n").unwrap();
-        infect_memory_only(&env, &[MemoryHost::Claude], false).unwrap();
+        infect_memory_only(&env, &[MemoryHost::CLAUDE], false).unwrap();
         mutate_state(&env.home, env.xdg_state_home(), |st| {
             st.set_revoked("claude", "revoked");
             Ok(())
@@ -4194,7 +4168,7 @@ mod tests {
 
         let r = infect_memory_only_with_hooks(
             &env,
-            &[MemoryHost::Claude],
+            &[MemoryHost::CLAUDE],
             false,
             RevocationPolicy::PreserveRevocation,
             &OperationHooks::default(),
@@ -4218,20 +4192,20 @@ mod tests {
             "<!-- harvey:infect-global START v12 -->\nlegacy\n<!-- harvey:infect-global END -->\n";
         fs::write(&gemini_md, legacy).unwrap();
 
-        let verify = verify_memory_only(&env, &[MemoryHost::Gemini]).unwrap();
+        let verify = verify_memory_only(&env, &[MemoryHost::GEMINI]).unwrap();
         assert_eq!(verify.hosts[0].status, VerifyStatus::NotOwned);
         assert!(verify.hosts[0]
             .residual_wiring
             .contains(&"legacy-bootstrap-present".to_string()));
 
-        let infect = infect_memory_only(&env, &[MemoryHost::Gemini], false).unwrap();
+        let infect = infect_memory_only(&env, &[MemoryHost::GEMINI], false).unwrap();
         assert!(matches!(
             infect.results[0].outcome,
             MemoryInfectOutcome::Conflict(_)
         ));
         assert_eq!(fs::read_to_string(&gemini_md).unwrap(), legacy);
 
-        let uninfect = uninfect_memory_only(&env, &[MemoryHost::Gemini], false).unwrap();
+        let uninfect = uninfect_memory_only(&env, &[MemoryHost::GEMINI], false).unwrap();
         assert_eq!(uninfect.results[0].outcome, MemoryUninfectOutcome::NotOwned);
         assert!(uninfect.results[0].revoked);
         assert!(uninfect.results[0]
@@ -4241,44 +4215,37 @@ mod tests {
     }
 
     #[test]
-    fn parse_hosts_bounds_strictly_to_four_supported_hosts() {
-        let ok = parse_hosts(&[
-            "codex".into(),
-            "claude".into(),
-            "gemini".into(),
-            "opencode".into(),
-            "codex".into(),
-        ])
+    fn parse_hosts_deduplicates_names_and_rejects_unknown_hosts() {
+        let (_tmp, env) = make_isolated_env();
+        let ok = parse_hosts(
+            &env,
+            &[
+                "codex".into(),
+                "claude".into(),
+                "gemini".into(),
+                "opencode".into(),
+                "codex".into(),
+            ],
+        )
         .unwrap();
         assert_eq!(
             ok,
             vec![
-                MemoryHost::Codex,
-                MemoryHost::Claude,
-                MemoryHost::Gemini,
-                MemoryHost::OpenCode,
+                MemoryHost::CODEX,
+                MemoryHost::CLAUDE,
+                MemoryHost::GEMINI,
+                MemoryHost::OPENCODE,
             ]
         );
-        assert!(parse_hosts(&[]).is_err());
-        for rejected in [
-            "cursor",
-            "copilot",
-            "vibe",
-            "qwen",
-            "pi",
-            "kimi",
-            "opencode2",
-            "claude-code",
-            "all",
-            "",
-        ] {
-            let err = parse_hosts(&[rejected.into()]).unwrap_err();
+        assert!(parse_hosts(&env, &[]).is_err());
+        for rejected in ["copilot", "opencode2", "claude-code", "all", ""] {
+            let err = parse_hosts(&env, &[rejected.into()]).unwrap_err();
             assert!(
                 err.to_string().contains("unsupported --host"),
                 "expected clear rejection for '{rejected}', got: {err}"
             );
             // Mixed valid + invalid must fail before returning any host.
-            assert!(parse_hosts(&["codex".into(), rejected.into()]).is_err());
+            assert!(parse_hosts(&env, &["codex".into(), rejected.into()]).is_err());
         }
     }
 
@@ -4300,12 +4267,12 @@ mod tests {
         fs::write(dir_b.join("CLAUDE.md"), "# B\n").unwrap();
 
         env.claude_config_dir = Some(dir_a.clone());
-        let inf = infect_memory_only(&env, &[MemoryHost::Claude], false).unwrap();
+        let inf = infect_memory_only(&env, &[MemoryHost::CLAUDE], false).unwrap();
         assert_eq!(inf.results[0].outcome, MemoryInfectOutcome::Installed);
 
         // Switch CLAUDE_CONFIG_DIR to B (no ledger row for B) -> repair MUST refuse!
         env.claude_config_dir = Some(dir_b.clone());
-        let rep_b = repair_memory_only(&env, &[MemoryHost::Claude], false).unwrap();
+        let rep_b = repair_memory_only(&env, &[MemoryHost::CLAUDE], false).unwrap();
         assert!(matches!(
             rep_b.results[0].outcome,
             MemoryInfectOutcome::Refused(_)
@@ -4318,7 +4285,7 @@ mod tests {
         // Back to A: delete A/CLAUDE.md -> repair MUST refuse and NEVER recreate file!
         env.claude_config_dir = Some(dir_a.clone());
         fs::remove_file(dir_a.join("CLAUDE.md")).unwrap();
-        let rep_missing = repair_memory_only(&env, &[MemoryHost::Claude], false).unwrap();
+        let rep_missing = repair_memory_only(&env, &[MemoryHost::CLAUDE], false).unwrap();
         assert!(matches!(
             rep_missing.results[0].outcome,
             MemoryInfectOutcome::Refused(_)
@@ -4327,7 +4294,7 @@ mod tests {
 
         // Restore A/CLAUDE.md without block (stripped drift) -> repair rewrites block!
         fs::write(dir_a.join("CLAUDE.md"), "# A\n").unwrap();
-        let rep_ok = repair_memory_only(&env, &[MemoryHost::Claude], false).unwrap();
+        let rep_ok = repair_memory_only(&env, &[MemoryHost::CLAUDE], false).unwrap();
         assert_eq!(rep_ok.results[0].outcome, MemoryInfectOutcome::Updated);
         assert!(fs::read_to_string(dir_a.join("CLAUDE.md"))
             .unwrap()
@@ -4341,7 +4308,7 @@ mod tests {
         })
         .unwrap();
         fs::write(dir_a.join("CLAUDE.md"), "# A stripped\n").unwrap();
-        let rep_revoked = repair_memory_only(&env, &[MemoryHost::Claude], false).unwrap();
+        let rep_revoked = repair_memory_only(&env, &[MemoryHost::CLAUDE], false).unwrap();
         assert!(matches!(
             rep_revoked.results[0].outcome,
             MemoryInfectOutcome::Refused(_)
@@ -4355,37 +4322,32 @@ mod tests {
     }
 
     #[test]
-    fn verify_json_emits_stable_schema_cross_platform_for_all_four_hosts() {
+    fn verify_json_emits_stable_schema_cross_platform() {
         let (_tmp, mut env) = make_isolated_env();
         fs::create_dir_all(env.home.join(".codex")).unwrap();
         fs::create_dir_all(env.home.join(".claude")).unwrap();
         fs::create_dir_all(env.home.join(".gemini")).unwrap();
         fs::create_dir_all(env.home.join(".config").join("opencode")).unwrap();
 
-        // Infect supported v1 hosts (Claude, Gemini, OpenCode); Codex is unsupported (D15).
-        let inf_codex = infect_memory_only(&env, &[MemoryHost::Codex], false).unwrap();
-        assert!(inf_codex.has_failures());
-        assert_eq!(
-            inf_codex.results[0].outcome,
-            MemoryInfectOutcome::Unsupported(CODEX_UNSUPPORTED_REASON.to_string())
-        );
-        assert!(!env.home.join("AGENTS.md").exists());
-
-        let inf = infect_memory_only(
+        let selected = parse_hosts(
             &env,
-            &[MemoryHost::Claude, MemoryHost::Gemini, MemoryHost::OpenCode],
-            false,
+            &[
+                "codex".into(),
+                "claude".into(),
+                "gemini".into(),
+                "opencode".into(),
+            ],
         )
         .unwrap();
+        let inf = infect_memory_only(&env, &selected, false).unwrap();
         assert!(!inf.has_failures());
-
-        let report = verify_memory_only(&env, MemoryHost::ALL).unwrap();
-        // Not clean because Codex is unsupported.
-        assert!(!report.clean);
+        assert!(!env.home.join("AGENTS.md").exists());
+        let report = verify_memory_only(&env, &selected).unwrap();
+        assert!(report.clean);
         let json: serde_json::Value = serde_json::to_value(&report).unwrap();
         assert_eq!(json["schemaVersion"], 1);
         assert_eq!(json["mode"], "memory-only");
-        assert_eq!(json["clean"], false);
+        assert_eq!(json["clean"], true);
         let hosts = json["hosts"].as_array().unwrap();
         assert_eq!(hosts.len(), 4);
 
@@ -4431,15 +4393,8 @@ mod tests {
             );
         }
 
-        // Codex -> unsupported with codex-global-slot-not-loaded.
-        assert_eq!(hosts[0]["host"], "codex");
-        assert_eq!(hosts[0]["status"], "unsupported");
-        assert_eq!(hosts[0]["reason"], CODEX_UNSUPPORTED_REASON);
-        assert_eq!(hosts[0]["upToDate"], false);
-        assert_eq!(hosts[0]["legacyBlockPresent"], false);
-
-        // Claude, Gemini, OpenCode -> configured & upToDate.
         for (idx, (id, expected_fmt, expected_entry)) in [
+            ("codex", "markdown", "block:makakoo:infect-memory"),
             ("claude", "markdown", "block:makakoo:infect-memory"),
             ("gemini", "markdown", "block:makakoo:infect-memory"),
             ("opencode", "opencode-json", MEMORY_OPENCODE_BLOCK_ID),
@@ -4447,7 +4402,7 @@ mod tests {
         .iter()
         .enumerate()
         {
-            let item = &hosts[idx + 1];
+            let item = &hosts[idx];
             assert_eq!(item["host"], *id);
             assert_eq!(item["status"], "configured");
             assert_eq!(item["format"], *expected_fmt);
@@ -4463,7 +4418,7 @@ mod tests {
         let mh2 = env.makakoo_home.parent().unwrap().join("makakoo-b");
         fs::create_dir_all(&mh2).unwrap();
         env.makakoo_home = mh2;
-        let stale = verify_memory_only(&env, &[MemoryHost::Claude, MemoryHost::OpenCode]).unwrap();
+        let stale = verify_memory_only(&env, &[MemoryHost::CLAUDE, MemoryHost::OPENCODE]).unwrap();
         assert!(!stale.clean);
         for h in &stale.hosts {
             assert_eq!(h.status, VerifyStatus::Configured);
@@ -4481,7 +4436,7 @@ mod tests {
             "{ broken json",
         )
         .unwrap();
-        let bad = verify_memory_only(&env, &[MemoryHost::OpenCode]).unwrap();
+        let bad = verify_memory_only(&env, &[MemoryHost::OPENCODE]).unwrap();
         assert!(!bad.clean);
         assert_eq!(bad.hosts[0].status, VerifyStatus::Refused);
     }

@@ -8,7 +8,7 @@
 //! - Reject dangling symlinks and any leaf or parent symlink resolving outside
 //!   the host's own approved roots / canonical slot path, into another host's
 //!   roots, or into forbidden system paths. `$HOME` as a whole is never a root.
-//! - Count a host present only if its CLI binary resolves locally OR its slot
+//! - Count a host present only if its configuration
 //!   directory is a real directory (not a regular file, not a dangling link).
 //! - Immediately before rename/unlink under the lock, re-resolve the target and
 //!   require `real_path == locked_path`, matching pre-write SHA-256, and matching
@@ -23,9 +23,10 @@ use anyhow::{anyhow, bail, Context, Result};
 use sha2::{Digest, Sha256};
 
 use crate::infect::config_lock::new_uuid_v4;
+use crate::infect::custom;
 use crate::infect::slots::{
-    expand_tilde_against, resolve_opencode_config_path, SlotFormat, MEMORY_MARKDOWN_BLOCK_ID,
-    MEMORY_OPENCODE_BLOCK_ID,
+    expand_tilde_against, resolve_opencode_config_path, CliSlot, SlotFormat,
+    MEMORY_MARKDOWN_BLOCK_ID, MEMORY_OPENCODE_BLOCK_ID, SLOTS,
 };
 
 #[cfg(unix)]
@@ -44,7 +45,7 @@ pub struct PathEnv {
     pub opencode_config: Option<PathBuf>,
     pub opencode_home: Option<PathBuf>,
     pub xdg_config_home: Option<PathBuf>,
-    pub path_var: Option<OsString>,
+    custom_hosts: Vec<custom::CustomHost>,
 }
 
 impl PathEnv {
@@ -54,6 +55,7 @@ impl PathEnv {
         let makakoo_home = makakoo_core::platform::makakoo_home();
         Ok(Self {
             home,
+            custom_hosts: load_custom_hosts(&makakoo_home),
             makakoo_home,
             xdg_state_home: non_empty_env_path("XDG_STATE_HOME"),
             codex_home: non_empty_env_path("CODEX_HOME"),
@@ -61,7 +63,6 @@ impl PathEnv {
             opencode_config: non_empty_env_path("OPENCODE_CONFIG"),
             opencode_home: non_empty_env_path("OPENCODE_HOME"),
             xdg_config_home: non_empty_env_path("XDG_CONFIG_HOME"),
-            path_var: std::env::var_os("PATH"),
         })
     }
 
@@ -72,6 +73,7 @@ impl PathEnv {
         if same_home {
             Self {
                 home,
+                custom_hosts: load_custom_hosts(&makakoo_home),
                 makakoo_home,
                 xdg_state_home: non_empty_env_path("XDG_STATE_HOME"),
                 codex_home: non_empty_env_path("CODEX_HOME"),
@@ -79,11 +81,11 @@ impl PathEnv {
                 opencode_config: non_empty_env_path("OPENCODE_CONFIG"),
                 opencode_home: non_empty_env_path("OPENCODE_HOME"),
                 xdg_config_home: non_empty_env_path("XDG_CONFIG_HOME"),
-                path_var: std::env::var_os("PATH"),
             }
         } else {
             Self {
                 home,
+                custom_hosts: load_custom_hosts(&makakoo_home),
                 makakoo_home,
                 xdg_state_home: None,
                 codex_home: None,
@@ -91,7 +93,6 @@ impl PathEnv {
                 opencode_config: None,
                 opencode_home: None,
                 xdg_config_home: None,
-                path_var: None,
             }
         }
     }
@@ -101,6 +102,7 @@ impl PathEnv {
     pub fn isolated(home: PathBuf, makakoo_home: PathBuf) -> Self {
         Self {
             home,
+            custom_hosts: load_custom_hosts(&makakoo_home),
             makakoo_home,
             xdg_state_home: None,
             codex_home: None,
@@ -108,7 +110,6 @@ impl PathEnv {
             opencode_config: None,
             opencode_home: None,
             xdg_config_home: None,
-            path_var: None,
         }
     }
 
@@ -124,12 +125,22 @@ fn non_empty_env_path(key: &str) -> Option<PathBuf> {
 }
 
 /// Supported hosts for confined `--memory-only` operations (Spec 21 §4.1 / CW-4.1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum MemoryHost {
-    Codex,
-    Claude,
-    Gemini,
-    OpenCode,
+// Snapshot the registry once per operation. The ledger keys hosts by lowercase ID.
+fn load_custom_hosts(makakoo_home: &Path) -> Vec<custom::CustomHost> {
+    let mut hosts = custom::load(makakoo_home);
+    for host in &mut hosts {
+        host.name.make_ascii_lowercase();
+    }
+    hosts.retain(|host| !SLOTS.iter().any(|slot| slot.name == host.name));
+    hosts
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MemoryHost<'a> {
+    name: &'a str,
+    rel_path: &'a str,
+    format: SlotFormat,
+    custom: bool,
 }
 
 /// Stable slot serialization format reported by `--memory-only --verify --json`.
@@ -192,194 +203,126 @@ impl ApprovedScope {
     }
 }
 
-impl MemoryHost {
-    pub const ALL: &'static [MemoryHost] = &[
-        MemoryHost::Codex,
-        MemoryHost::Claude,
-        MemoryHost::Gemini,
-        MemoryHost::OpenCode,
-    ];
+impl<'a> MemoryHost<'a> {
+    #[cfg(test)]
+    pub const CLAUDE: Self = Self::from_slot(&crate::infect::slots::CLAUDE_SLOT);
+    #[cfg(test)]
+    pub const GEMINI: Self = Self::from_slot(&crate::infect::slots::GEMINI_SLOT);
+    #[cfg(test)]
+    pub const CODEX: Self = Self::from_slot(&crate::infect::slots::CODEX_SLOT);
+    pub const OPENCODE: Self = Self::from_slot(&crate::infect::slots::OPENCODE_SLOT);
 
-    pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "codex" => Some(MemoryHost::Codex),
-            "claude" => Some(MemoryHost::Claude),
-            "gemini" => Some(MemoryHost::Gemini),
-            "opencode" => Some(MemoryHost::OpenCode),
-            _ => None,
+    const fn from_slot(slot: &'static CliSlot) -> Self {
+        Self {
+            name: slot.name,
+            rel_path: slot.rel_path,
+            format: slot.format,
+            custom: false,
         }
     }
 
-    pub fn as_str(&self) -> &'static str {
-        match self {
-            MemoryHost::Codex => "codex",
-            MemoryHost::Claude => "claude",
-            MemoryHost::Gemini => "gemini",
-            MemoryHost::OpenCode => "opencode",
-        }
+    pub fn all(env: &'a PathEnv) -> impl Iterator<Item = Self> {
+        SLOTS
+            .iter()
+            .map(Self::from_slot)
+            .chain(env.custom_hosts.iter().map(|host| Self {
+                name: &host.name,
+                rel_path: &host.bootstrap_path,
+                format: SlotFormat::Markdown,
+                custom: true,
+            }))
     }
 
-    pub fn binary_name(&self) -> &'static str {
-        self.as_str()
+    pub fn parse(env: &'a PathEnv, raw: &str) -> Option<Self> {
+        Self::all(env).find(|host| host.name.eq_ignore_ascii_case(raw.trim()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        self.name
     }
 
     pub fn format(&self) -> SlotFormat {
-        match self {
-            MemoryHost::OpenCode => SlotFormat::OpencodeJson,
-            MemoryHost::Codex | MemoryHost::Claude | MemoryHost::Gemini => SlotFormat::Markdown,
-        }
+        self.format
     }
 
     pub fn verify_format(&self) -> VerifySlotFormat {
-        match self {
-            MemoryHost::OpenCode => VerifySlotFormat::OpencodeJson,
-            MemoryHost::Codex | MemoryHost::Claude | MemoryHost::Gemini => {
-                VerifySlotFormat::Markdown
-            }
+        match self.format {
+            SlotFormat::OpencodeJson => VerifySlotFormat::OpencodeJson,
+            SlotFormat::Markdown | SlotFormat::KimiYaml => VerifySlotFormat::Markdown,
         }
     }
 
     pub fn block_id(&self) -> &'static str {
-        match self {
-            MemoryHost::OpenCode => MEMORY_OPENCODE_BLOCK_ID,
-            MemoryHost::Codex | MemoryHost::Claude | MemoryHost::Gemini => MEMORY_MARKDOWN_BLOCK_ID,
+        match self.format {
+            SlotFormat::OpencodeJson => MEMORY_OPENCODE_BLOCK_ID,
+            _ => MEMORY_MARKDOWN_BLOCK_ID,
         }
     }
 
-    /// Default file mode when creating a brand-new slot file (CW-0.3 §3).
     pub fn default_new_file_mode(&self) -> u32 {
-        match self {
-            MemoryHost::OpenCode => 0o600,
-            MemoryHost::Codex | MemoryHost::Claude | MemoryHost::Gemini => 0o644,
+        match self.format {
+            SlotFormat::OpencodeJson => 0o600,
+            _ => 0o644,
         }
     }
 
-    /// Whether this host is supported for memory-only `infect` / `repair` in v1
-    /// (Decision D15: Codex memory is out of v1 because `$HOME/AGENTS.md` is not
-    /// loaded by stock Codex inside repositories).
-    pub fn is_supported_v1(&self) -> bool {
-        !matches!(self, MemoryHost::Codex)
-    }
-
-    /// Default slot path under `$HOME` without env overrides.
     pub fn default_slot_path(&self, env: &PathEnv) -> PathBuf {
-        match self {
-            MemoryHost::Codex => env.home.join("AGENTS.md"),
-            MemoryHost::Claude => env.home.join(".claude").join("CLAUDE.md"),
-            MemoryHost::Gemini => env.home.join(".gemini").join("GEMINI.md"),
-            MemoryHost::OpenCode => env
-                .home
-                .join(".config")
-                .join("opencode")
-                .join("opencode.json"),
+        // Full infect still uses ~/AGENTS.md with model_instructions_file.
+        // Memory-only never changes config.toml and must use Codex's native slot.
+        if self.name == "codex" {
+            return env.home.join(".codex").join("AGENTS.md");
         }
+        env.home.join(self.rel_path).components().collect()
     }
 
-    /// Resolve the host's memory slot path under `env`.
     pub fn resolve_slot_path(&self, env: &PathEnv) -> PathBuf {
-        match self {
-            MemoryHost::Codex => env.home.join("AGENTS.md"),
-            MemoryHost::Claude => {
-                let dir = env
-                    .claude_config_dir
-                    .as_deref()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .map(|p| expand_tilde_against(p, &env.home))
-                    .unwrap_or_else(|| env.home.join(".claude"));
-                dir.join("CLAUDE.md")
-            }
-            MemoryHost::Gemini => env.home.join(".gemini").join("GEMINI.md"),
-            MemoryHost::OpenCode => resolve_opencode_config_path(
+        match self.name {
+            "codex" => Self::codex_config_toml_path(env).with_file_name("AGENTS.md"),
+            "claude" => env
+                .claude_config_dir
+                .as_deref()
+                .filter(|p| !p.as_os_str().is_empty())
+                .map(|p| expand_tilde_against(p, &env.home).join("CLAUDE.md"))
+                .unwrap_or_else(|| self.default_slot_path(env)),
+            "opencode" => resolve_opencode_config_path(
                 &env.home,
                 env.opencode_config.as_deref(),
                 env.opencode_home.as_deref(),
                 env.xdg_config_home.as_deref(),
             ),
+            _ => self.default_slot_path(env),
         }
     }
 
-    /// Resolve Codex's `config.toml` path (used for read-only residual wiring checks).
     pub fn codex_config_toml_path(env: &PathEnv) -> PathBuf {
-        let dir = env
-            .codex_home
+        env.codex_home
             .as_deref()
             .filter(|p| !p.as_os_str().is_empty())
             .map(|p| expand_tilde_against(p, &env.home))
-            .unwrap_or_else(|| env.home.join(".codex"));
-        dir.join("config.toml")
+            .unwrap_or_else(|| env.home.join(".codex"))
+            .join("config.toml")
     }
 
-    /// Determine whether this host is present on the machine.
-    ///
-    /// A host counts as present only if:
-    /// - its CLI binary resolves locally on `PATH`, OR
-    /// - its slot directory is a real directory (not a regular file, not a
-    ///   dangling symlink).
-    ///
-    /// Note: For Claude/Gemini/OpenCode whose slot lives inside the slot
-    /// directory, a non-dangling symlink pointing to an existing directory
-    /// is also handed to [`resolve_safe_target`] so symlink escapes fail closed
-    /// with an explicit refusal rather than being silently ignored. For Codex,
-    /// whose slot is `~/AGENTS.md` (outside `~/.codex`), `~/.codex` must be a
-    /// real directory (`!is_symlink && is_dir`).
+    fn default_config_dir(&self, env: &PathEnv) -> PathBuf {
+        if self.format == SlotFormat::KimiYaml {
+            // agents/makakoo is our own agent, not the host configuration root.
+            return env.home.join(".kimi");
+        }
+        self.default_slot_path(env)
+            .parent()
+            .unwrap_or(&env.home)
+            .to_path_buf()
+    }
+
     pub fn is_present(&self, env: &PathEnv) -> bool {
-        if find_executable_in_path(self.binary_name(), env.path_var.as_deref()).is_some() {
-            return true;
+        if self.format == SlotFormat::KimiYaml {
+            return self.default_config_dir(env).is_dir();
         }
-        match self {
-            MemoryHost::Codex => {
-                let codex_dir = env
-                    .codex_home
-                    .as_deref()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .map(|p| expand_tilde_against(p, &env.home))
-                    .unwrap_or_else(|| env.home.join(".codex"));
-                fs::symlink_metadata(&codex_dir)
-                    .map(|m| m.file_type().is_dir())
-                    .unwrap_or(false)
-            }
-            MemoryHost::Claude => {
-                let claude_dir = env
-                    .claude_config_dir
-                    .as_deref()
-                    .filter(|p| !p.as_os_str().is_empty())
-                    .map(|p| expand_tilde_against(p, &env.home))
-                    .unwrap_or_else(|| env.home.join(".claude"));
-                is_dir_or_live_dir_symlink(&claude_dir)
-            }
-            MemoryHost::Gemini => is_dir_or_live_dir_symlink(&env.home.join(".gemini")),
-            MemoryHost::OpenCode => {
-                if env
-                    .opencode_config
-                    .as_deref()
-                    .is_some_and(|p| !p.as_os_str().is_empty())
-                {
-                    let slot_path = self.resolve_slot_path(env);
-                    // Explicit OPENCODE_CONFIG points directly at a file: count
-                    // present only if that slot entry exists (including FIFO or
-                    // symlink so target validation fails closed on bad types).
-                    fs::symlink_metadata(&slot_path).is_ok()
-                } else if let Some(oc_home) = env
-                    .opencode_home
-                    .as_deref()
-                    .filter(|p| !p.as_os_str().is_empty())
-                {
-                    is_dir_or_live_dir_symlink(&expand_tilde_against(oc_home, &env.home))
-                } else if let Some(xdg) = env
-                    .xdg_config_home
-                    .as_deref()
-                    .filter(|p| !p.as_os_str().is_empty() && p.is_absolute())
-                {
-                    is_dir_or_live_dir_symlink(&xdg.join("opencode"))
-                } else {
-                    is_dir_or_live_dir_symlink(&env.home.join(".config").join("opencode"))
-                }
-            }
-        }
+        self.resolve_slot_path(env)
+            .parent()
+            .is_some_and(Path::is_dir)
     }
 
-    /// Compute the host's own `(approved_dirs, approved_exact_files)` without
-    /// ever granting `$HOME` as a whole directory root.
     fn own_roots_and_files(
         &self,
         env: &PathEnv,
@@ -387,10 +330,8 @@ impl MemoryHost {
     ) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
         let mut dirs = Vec::new();
         let mut exact_files = Vec::new();
-        match self {
-            MemoryHost::Codex => {
-                // Codex approved roots: `$CODEX_HOME` or `~/.codex`, PLUS the
-                // exact home `~/AGENTS.md` slot file. `$HOME` is NOT a root.
+        match self.name {
+            "codex" => {
                 if let Some(ch) = env
                     .codex_home
                     .as_deref()
@@ -408,9 +349,8 @@ impl MemoryHost {
                 } else {
                     dirs.push(real_home.join(".codex"));
                 }
-                exact_files.push(real_home.join("AGENTS.md"));
             }
-            MemoryHost::Claude => {
+            "claude" => {
                 if let Some(cd) = env
                     .claude_config_dir
                     .as_deref()
@@ -429,10 +369,7 @@ impl MemoryHost {
                     dirs.push(real_home.join(".claude"));
                 }
             }
-            MemoryHost::Gemini => {
-                dirs.push(real_home.join(".gemini"));
-            }
-            MemoryHost::OpenCode => {
+            "opencode" => {
                 if let Some(cfg) = env
                     .opencode_config
                     .as_deref()
@@ -479,6 +416,23 @@ impl MemoryHost {
                     dirs.push(real_home.join(".config").join("opencode"));
                 }
             }
+            _ => {
+                let root = self.default_config_dir(env);
+                let root = root
+                    .strip_prefix(&env.home)
+                    .map(|p| real_home.join(p))
+                    .unwrap_or(root);
+                if self.custom {
+                    // A registration authorizes a specific file, not arbitrary
+                    // symlink targets in its parent (which may even be HOME).
+                    let slot = self.default_slot_path(env);
+                    if let Some(name) = slot.file_name() {
+                        exact_files.push(root.join(name));
+                    }
+                } else {
+                    dirs.push(root);
+                }
+            }
         }
         Ok((dirs, exact_files))
     }
@@ -490,49 +444,7 @@ impl MemoryHost {
             .with_context(|| format!("cannot resolve $HOME {}", env.home.display()))?;
         let (dirs, exact_files) = self.own_roots_and_files(env, &real_home)?;
 
-        let mut other_host_dirs = Vec::new();
-        let mut other_host_files = Vec::new();
-        for &other in MemoryHost::ALL {
-            if other == *self {
-                continue;
-            }
-            // Always exclude other hosts' canonical default roots.
-            match other {
-                MemoryHost::Codex => {
-                    other_host_dirs.push(real_home.join(".codex"));
-                    other_host_files.push(real_home.join("AGENTS.md"));
-                }
-                MemoryHost::Claude => {
-                    other_host_dirs.push(real_home.join(".claude"));
-                }
-                MemoryHost::Gemini => {
-                    other_host_dirs.push(real_home.join(".gemini"));
-                }
-                MemoryHost::OpenCode => {
-                    other_host_dirs.push(real_home.join(".config").join("opencode"));
-                }
-            }
-            // Also exclude env-overridden roots for other hosts when resolvable.
-            if let Ok((o_dirs, o_files)) = other.own_roots_and_files(env, &real_home) {
-                other_host_dirs.extend(o_dirs);
-                other_host_files.extend(o_files);
-            }
-            // Triage #5 (Codex P1-5): exclude the *resolved* destination of every
-            // other supported host's slot (not only its spelling), so a symlink
-            // like `~/AGENTS.md -> ~/.claude/CLAUDE.md` is refused as a shared
-            // destination even from the target host's side.
-            for candidate in [other.resolve_slot_path(env), other.default_slot_path(env)] {
-                if let Ok(resolved) = fs::canonicalize(&candidate) {
-                    if !other_host_files.contains(&resolved) {
-                        other_host_files.push(resolved);
-                    }
-                } else if let Ok(resolved) = canonicalize_existing_prefix(&candidate) {
-                    if !other_host_files.contains(&resolved) {
-                        other_host_files.push(resolved);
-                    }
-                }
-            }
-        }
+        let (other_host_dirs, other_host_files) = Self::exclusions(env, &real_home, Some(self));
 
         Ok(ApprovedScope {
             dirs,
@@ -570,28 +482,7 @@ impl MemoryHost {
         }
         let real_home = canonicalize_existing_prefix(&env.home)
             .with_context(|| format!("cannot resolve $HOME {}", env.home.display()))?;
-        let mut other_host_dirs = Vec::new();
-        let mut other_host_files = Vec::new();
-        for &other in MemoryHost::ALL {
-            if other == *self {
-                continue;
-            }
-            match other {
-                MemoryHost::Codex => {
-                    other_host_dirs.push(real_home.join(".codex"));
-                    other_host_files.push(real_home.join("AGENTS.md"));
-                }
-                MemoryHost::Claude => other_host_dirs.push(real_home.join(".claude")),
-                MemoryHost::Gemini => other_host_dirs.push(real_home.join(".gemini")),
-                MemoryHost::OpenCode => {
-                    other_host_dirs.push(real_home.join(".config").join("opencode"))
-                }
-            }
-            if let Ok((o_dirs, o_files)) = other.own_roots_and_files(env, &real_home) {
-                other_host_dirs.extend(o_dirs);
-                other_host_files.extend(o_files);
-            }
-        }
+        let (other_host_dirs, other_host_files) = Self::exclusions(env, &real_home, Some(self));
         Ok(ApprovedScope {
             dirs: Vec::new(),
             exact_files: vec![recorded_real_path.to_path_buf()],
@@ -619,21 +510,7 @@ impl MemoryHost {
         let exact_file = bootstrap_dir.join("memory-instructions.md");
         let real_home = canonicalize_existing_prefix(&env.home)
             .with_context(|| format!("cannot resolve $HOME {}", env.home.display()))?;
-        let mut other_host_dirs = Vec::new();
-        let mut other_host_files = Vec::new();
-        for &h in MemoryHost::ALL {
-            match h {
-                MemoryHost::Codex => {
-                    other_host_dirs.push(real_home.join(".codex"));
-                    other_host_files.push(real_home.join("AGENTS.md"));
-                }
-                MemoryHost::Claude => other_host_dirs.push(real_home.join(".claude")),
-                MemoryHost::Gemini => other_host_dirs.push(real_home.join(".gemini")),
-                MemoryHost::OpenCode => {
-                    other_host_dirs.push(real_home.join(".config").join("opencode"))
-                }
-            }
-        }
+        let (other_host_dirs, other_host_files) = Self::exclusions(env, &real_home, None);
         Ok(ApprovedScope {
             dirs: Vec::new(),
             exact_files: vec![exact_file],
@@ -641,16 +518,45 @@ impl MemoryHost {
             other_host_files,
         })
     }
-}
 
-fn is_dir_or_live_dir_symlink(path: &Path) -> bool {
-    match fs::metadata(path) {
-        Ok(meta) => meta.is_dir(),
-        Err(_) => false,
+    // Include default roots, overrides, and both sides of slot symlinks for
+    // every registered host, including when undoing an older destination.
+    fn exclusions(
+        env: &PathEnv,
+        real_home: &Path,
+        owner: Option<&MemoryHost>,
+    ) -> (Vec<PathBuf>, Vec<PathBuf>) {
+        let mut dirs = Vec::new();
+        let mut files = Vec::new();
+        for other in MemoryHost::all(env) {
+            if owner.is_some_and(|h| h.name == other.name) {
+                continue;
+            }
+            if !other.custom {
+                if let Ok(rel) = other.default_config_dir(env).strip_prefix(&env.home) {
+                    dirs.push(real_home.join(rel));
+                }
+            }
+            if let Ok((roots, exact)) = other.own_roots_and_files(env, real_home) {
+                dirs.extend(roots);
+                files.extend(exact);
+            }
+            let mut candidates = vec![other.resolve_slot_path(env), other.default_slot_path(env)];
+            if other.name == "codex" {
+                candidates.push(env.home.join("AGENTS.md"));
+            }
+            for path in candidates {
+                if let Ok(p) =
+                    fs::canonicalize(&path).or_else(|_| canonicalize_existing_prefix(&path))
+                {
+                    files.push(p);
+                }
+            }
+        }
+        (dirs, files)
     }
 }
 
-/// Platform inode identity for pre-commit verification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileIdentity {
     pub dev: u64,
@@ -1106,6 +1012,35 @@ fn is_valid_uuid_hex(s: &str) -> bool {
     true
 }
 
+/// Only Makakoo-owned directories may be created. Never recreate a host
+/// configuration directory that disappeared after the presence check.
+pub fn stage_instruction_file(tmp_path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+    if let Some(parent) = tmp_path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create parent dir {}", parent.display()))?;
+    }
+    stage_atomic_temp_file(tmp_path, bytes, mode)
+}
+
+pub fn stage_slot_file(host: MemoryHost, tmp_path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+    if host.format == SlotFormat::KimiYaml {
+        // Create only agents/makakoo below an existing .kimi, never .kimi itself.
+        if let Some(agent) = tmp_path
+            .parent()
+            .filter(|dir| dir.ends_with("agents/makakoo"))
+        {
+            for dir in agent.parent().into_iter().chain([agent]) {
+                if !dir.is_dir() {
+                    fs::create_dir(dir).with_context(|| {
+                        format!("failed to create parent dir {}", dir.display())
+                    })?;
+                }
+            }
+        }
+    }
+    stage_atomic_temp_file(tmp_path, bytes, mode)
+}
+
 /// Write `bytes` to `tmp_path` using `create_new` (`O_EXCL | O_NOFOLLOW`),
 /// `fsync`, and explicit `chmod` to `mode`.
 pub fn stage_atomic_temp_file(tmp_path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
@@ -1117,9 +1052,6 @@ pub fn stage_atomic_temp_file(tmp_path: &Path, bytes: &[u8], mode: u32) -> Resul
             if !meta.is_dir() {
                 bail!("parent {} is not a directory", parent.display());
             }
-        } else {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("failed to create parent dir {}", parent.display()))?;
         }
     }
 
@@ -1285,44 +1217,6 @@ fn file_identity(meta: &fs::Metadata) -> Option<FileIdentity> {
     }
 }
 
-fn find_executable_in_path(binary: &str, path_var: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
-    let path_var = path_var?;
-    for dir in std::env::split_paths(path_var) {
-        if dir.as_os_str().is_empty() {
-            continue;
-        }
-        let candidate = dir.join(binary);
-        if is_executable_file(&candidate) {
-            return Some(candidate);
-        }
-        #[cfg(windows)]
-        for ext in &["exe", "cmd", "bat"] {
-            let with_ext = candidate.with_extension(ext);
-            if is_executable_file(&with_ext) {
-                return Some(with_ext);
-            }
-        }
-    }
-    None
-}
-
-fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
-        return false;
-    };
-    if !meta.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1348,9 +1242,9 @@ mod tests {
         fs::write(&claude_md, "# Claude secret\n").unwrap();
 
         // Codex P1 #1 minimal case: ~/AGENTS.md -> ~/.claude/CLAUDE.md
-        let agents_md = env.home.join("AGENTS.md");
+        let agents_md = env.home.join(".codex/AGENTS.md");
         std::os::unix::fs::symlink(&claude_md, &agents_md).unwrap();
-        let scope = MemoryHost::Codex.approved_scope(&env).unwrap();
+        let scope = MemoryHost::CODEX.approved_scope(&env).unwrap();
         let err = resolve_safe_target(&agents_md, &scope).unwrap_err();
         assert!(
             err.to_string().contains("another host")
@@ -1389,7 +1283,7 @@ mod tests {
         fs::write(&claude_md, "# Claude\n").unwrap();
         std::os::unix::fs::symlink(&claude_md, env.home.join("AGENTS.md")).unwrap();
 
-        let claude_scope = MemoryHost::Claude.approved_scope(&env).unwrap();
+        let claude_scope = MemoryHost::CLAUDE.approved_scope(&env).unwrap();
         let err = resolve_safe_target(&claude_md, &claude_scope).unwrap_err();
         assert!(
             err.to_string().contains("another host"),
@@ -1404,24 +1298,24 @@ mod tests {
 
         // Codex P1 #1 minimal case: regular file ~/.codex without binary or slot.
         fs::write(env.home.join(".codex"), "not a directory\n").unwrap();
-        assert!(!MemoryHost::Codex.is_present(&env));
+        assert!(!MemoryHost::CODEX.is_present(&env));
 
         // Dangling symlink ~/.codex.
         fs::remove_file(env.home.join(".codex")).unwrap();
         std::os::unix::fs::symlink(env.home.join("nonexistent-dir"), env.home.join(".codex"))
             .unwrap();
-        assert!(!MemoryHost::Codex.is_present(&env));
+        assert!(!MemoryHost::CODEX.is_present(&env));
 
         // Regular file ~/.claude and dangling ~/.gemini.
         fs::write(env.home.join(".claude"), "not a dir").unwrap();
-        assert!(!MemoryHost::Claude.is_present(&env));
+        assert!(!MemoryHost::CLAUDE.is_present(&env));
         std::os::unix::fs::symlink(env.home.join("missing"), env.home.join(".gemini")).unwrap();
-        assert!(!MemoryHost::Gemini.is_present(&env));
+        assert!(!MemoryHost::GEMINI.is_present(&env));
 
         // Real directory ~/.codex counts as present.
         fs::remove_file(env.home.join(".codex")).unwrap();
         fs::create_dir_all(env.home.join(".codex")).unwrap();
-        assert!(MemoryHost::Codex.is_present(&env));
+        assert!(MemoryHost::CODEX.is_present(&env));
     }
 
     #[cfg(unix)]
@@ -1456,7 +1350,7 @@ mod tests {
     }
 
     #[test]
-    fn four_host_slot_path_resolution_is_cross_platform_and_exact() {
+    fn host_slot_path_resolution_is_cross_platform_and_exact() {
         let root = if cfg!(windows) {
             PathBuf::from(r"C:\Users\alice")
         } else {
@@ -1465,40 +1359,40 @@ mod tests {
         let mh = root.join("MAKAKOO");
         let mut env = PathEnv::isolated(root.clone(), mh);
 
-        // Default resolution for all 4 bounded hosts:
+        // Default slots for hosts with supported path overrides and Gemini:
         assert_eq!(
-            MemoryHost::Codex.resolve_slot_path(&env),
-            root.join("AGENTS.md")
-        );
-        assert_ne!(
-            MemoryHost::Codex.resolve_slot_path(&env),
+            MemoryHost::CODEX.resolve_slot_path(&env),
             root.join(".codex").join("AGENTS.md")
         );
+        assert_ne!(
+            MemoryHost::CODEX.resolve_slot_path(&env),
+            root.join("AGENTS.md")
+        );
         assert_eq!(
-            MemoryHost::Claude.resolve_slot_path(&env),
+            MemoryHost::CLAUDE.resolve_slot_path(&env),
             root.join(".claude").join("CLAUDE.md")
         );
         assert_eq!(
-            MemoryHost::Gemini.resolve_slot_path(&env),
+            MemoryHost::GEMINI.resolve_slot_path(&env),
             root.join(".gemini").join("GEMINI.md")
         );
         assert_eq!(
-            MemoryHost::OpenCode.resolve_slot_path(&env),
+            MemoryHost::OPENCODE.resolve_slot_path(&env),
             root.join(".config").join("opencode").join("opencode.json")
         );
 
         // Empty CLAUDE_CONFIG_DIR falls back to ~/.claude/CLAUDE.md (never relative).
         env.claude_config_dir = Some(PathBuf::from(""));
         assert_eq!(
-            MemoryHost::Claude.resolve_slot_path(&env),
+            MemoryHost::CLAUDE.resolve_slot_path(&env),
             root.join(".claude").join("CLAUDE.md")
         );
 
-        // CODEX_HOME override does NOT redirect Codex away from $HOME/AGENTS.md.
+        // CODEX_HOME takes precedence over ~/.codex.
         env.codex_home = Some(root.join("custom-codex"));
         assert_eq!(
-            MemoryHost::Codex.resolve_slot_path(&env),
-            root.join("AGENTS.md")
+            MemoryHost::CODEX.resolve_slot_path(&env),
+            root.join("custom-codex").join("AGENTS.md")
         );
 
         // OpenCode env precedence: OPENCODE_CONFIG > OPENCODE_HOME > XDG_CONFIG_HOME > default.
@@ -1507,20 +1401,20 @@ mod tests {
         let oc_cfg = root.join("custom").join("oc.json");
         env.xdg_config_home = Some(xdg.clone());
         assert_eq!(
-            MemoryHost::OpenCode.resolve_slot_path(&env),
+            MemoryHost::OPENCODE.resolve_slot_path(&env),
             xdg.join("opencode").join("opencode.json")
         );
         env.opencode_home = Some(oc_home.clone());
         assert_eq!(
-            MemoryHost::OpenCode.resolve_slot_path(&env),
+            MemoryHost::OPENCODE.resolve_slot_path(&env),
             oc_home.join("opencode.json")
         );
         env.opencode_config = Some(oc_cfg.clone());
-        assert_eq!(MemoryHost::OpenCode.resolve_slot_path(&env), oc_cfg);
+        assert_eq!(MemoryHost::OPENCODE.resolve_slot_path(&env), oc_cfg);
 
         // On Windows, verify no resolved slot path mixes forward slashes.
         #[cfg(windows)]
-        for &host in MemoryHost::ALL {
+        for host in MemoryHost::all(&env) {
             let s = host.resolve_slot_path(&env).to_string_lossy().to_string();
             assert!(!s.contains('/'), "mixed slash in Windows path: {s}");
         }
@@ -1531,21 +1425,21 @@ mod tests {
         let (_tmp, mut env) = isolated_env();
         env.codex_home = Some(env.home.clone());
         assert!(
-            MemoryHost::Codex.approved_scope(&env).is_err(),
+            MemoryHost::CODEX.approved_scope(&env).is_err(),
             "CODEX_HOME=$HOME must be refused"
         );
         env.codex_home = None;
 
         env.claude_config_dir = Some(env.home.clone());
         assert!(
-            MemoryHost::Claude.approved_scope(&env).is_err(),
+            MemoryHost::CLAUDE.approved_scope(&env).is_err(),
             "CLAUDE_CONFIG_DIR=$HOME must be refused"
         );
         env.claude_config_dir = None;
 
         env.opencode_home = Some(env.home.clone());
         assert!(
-            MemoryHost::OpenCode.approved_scope(&env).is_err(),
+            MemoryHost::OPENCODE.approved_scope(&env).is_err(),
             "OPENCODE_HOME=$HOME must be refused"
         );
     }
