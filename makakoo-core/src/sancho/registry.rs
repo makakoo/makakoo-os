@@ -41,7 +41,11 @@ impl SanchoContext {
         emb: Arc<EmbeddingClient>,
         home: PathBuf,
     ) -> Self {
-        let bulk_emb = Arc::new(EmbeddingClient::new_bulk().with_endpoint(emb.base_url()));
+        let bulk_emb = if emb.is_local() {
+            Arc::clone(&emb)
+        } else {
+            Arc::new(EmbeddingClient::new_bulk().with_endpoint(emb.base_url()))
+        };
         Self {
             store,
             bus,

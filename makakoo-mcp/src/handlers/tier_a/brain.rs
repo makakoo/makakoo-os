@@ -9,6 +9,7 @@ use makakoo_core::llm::ChatMessage as LlmMessage;
 use makakoo_core::superbrain::memory_stack::{SemanticHit, SessionIdentity};
 use makakoo_core::superbrain::recall::RecallItem;
 use makakoo_core::superbrain::store::{SearchHit, VectorHit};
+use makakoo_core::superbrain::vector_model::search_brain_hybrid;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -117,9 +118,19 @@ impl BrainSearchHandler {
             .store
             .as_ref()
             .ok_or_else(|| RpcError::internal("subsystem not wired: store"))?;
-        let hits = store
-            .search(&query, limit)
-            .map_err(|e| RpcError::internal(format!("brain_search: {e}")))?;
+        let hits = search_brain_hybrid(
+            store,
+            self.ctx
+                .emb
+                .as_ref()
+                .filter(|_| params.get("semantic").and_then(Value::as_bool) != Some(false)),
+            self.ctx.bulk_emb.as_ref(),
+            &self.ctx.brain_rebuild,
+            &query,
+            limit,
+        )
+        .await
+        .map_err(|e| RpcError::internal(format!("brain_search: {e}")))?;
         track_search_hits(&self.ctx, &query, &hits, recall_source);
         Ok(json!(hits))
     }
@@ -131,7 +142,7 @@ impl ToolHandler for BrainSearchHandler {
         "brain_search"
     }
     fn description(&self) -> &str {
-        "FTS5 full-text search over the Brain. Returns BM25-ranked hits with \
+        "Search the Brain with keywords and available semantic vectors. Returns hits with \
          journal recency boost."
     }
     fn input_schema(&self) -> Value {
@@ -139,7 +150,8 @@ impl ToolHandler for BrainSearchHandler {
             "type": "object",
             "properties": {
                 "query": { "type": "string", "description": "Free-text query" },
-                "limit": { "type": "integer", "default": 10, "minimum": 1, "maximum": 100 }
+                "limit": { "type": "integer", "default": 10, "minimum": 1, "maximum": 100 },
+                "semantic": { "type": "boolean", "default": true, "description": "Set to false for keyword search only." }
             },
             "required": ["query"]
         })
@@ -168,7 +180,7 @@ impl ToolHandler for HarveyBrainSearchHandler {
         "harvey_brain_search"
     }
     fn description(&self) -> &str {
-        "Alias for brain_search. Search Harvey's Brain via FTS5."
+        "Alias for brain_search. Search the Brain by keyword and meaning."
     }
     fn input_schema(&self) -> Value {
         self.inner.input_schema()
@@ -202,11 +214,18 @@ impl BrainQueryHandler {
             .store
             .as_ref()
             .ok_or_else(|| RpcError::internal("subsystem not wired: store"))?;
-        let hits = store
-            .search(&query, top_k)
-            .map_err(|e| RpcError::internal(format!("brain_query: {e}")))?;
+        let hits = search_brain_hybrid(
+            store,
+            self.ctx.emb.as_ref(),
+            self.ctx.bulk_emb.as_ref(),
+            &self.ctx.brain_rebuild,
+            &query,
+            top_k,
+        )
+        .await
+        .map_err(|e| RpcError::internal(format!("brain_query: {e}")))?;
 
-        // Record underlying FTS hits regardless of LLM synthesis path.
+        // Record underlying retrieval hits regardless of LLM synthesis path.
         track_search_hits(&self.ctx, &query, &hits, recall_source);
 
         // No LLM wired → return the hits unchanged with an empty answer.
@@ -270,7 +289,7 @@ impl ToolHandler for BrainQueryHandler {
         "brain_query"
     }
     fn description(&self) -> &str {
-        "FTS5 search + LLM synthesis. Returns a grounded answer plus the \
+        "Keyword and semantic search + LLM synthesis. Returns a grounded answer plus the \
          source hits it was built from."
     }
     fn input_schema(&self) -> Value {

@@ -277,15 +277,26 @@ pub fn plan_markdown_insert(orig: &str, entry_bytes: &str) -> SpliceInsertPlan {
         "\n\n"
     };
     let sep_after = "\n";
-    let entry_start = orig.len() + sep_before.len();
+    splice_markdown(orig, orig.len(), sep_before, entry_bytes, sep_after)
+}
+
+fn splice_markdown(
+    orig: &str,
+    at: usize,
+    sep_before: &str,
+    entry_bytes: &str,
+    sep_after: &str,
+) -> SpliceInsertPlan {
+    let entry_start = at + sep_before.len();
     let entry_end = entry_start + entry_bytes.len();
 
     let mut post_text =
         String::with_capacity(orig.len() + sep_before.len() + entry_bytes.len() + sep_after.len());
-    post_text.push_str(orig);
+    post_text.push_str(&orig[..at]);
     post_text.push_str(sep_before);
     post_text.push_str(entry_bytes);
     post_text.push_str(sep_after);
+    post_text.push_str(&orig[at..]);
 
     let anchors = compute_markdown_anchors(&post_text, (entry_start, entry_end));
     let entry_sha256 = sha256_hex(entry_bytes.as_bytes());
@@ -299,6 +310,119 @@ pub fn plan_markdown_insert(orig: &str, entry_bytes: &str) -> SpliceInsertPlan {
         created_instructions_key: false,
         anchors,
     }
+}
+
+// Kimi stores Markdown inside a YAML string. Parse for validation, but never
+// reserialize user YAML: the ledger can own only our insertion, not their data.
+fn kimi_doc(raw: &str) -> Result<serde_yaml_ng::Value> {
+    serde_yaml_ng::from_str(raw).map_err(|e| anyhow!("invalid kimi YAML: {e}"))
+}
+
+const KIMI_LAYOUT: &str = "cannot safely edit Kimi ROLE_ADDITIONAL in this YAML layout";
+
+pub fn inspect_kimi(raw: &str) -> Result<MarkdownInspection> {
+    let doc = kimi_doc(raw)?;
+    let inspection = inspect_markdown(raw)?;
+    let role = crate::infect::writer::kimi_role_additional(&doc);
+    if inspection.memory_span.is_some() != inspect_markdown(&role)?.memory_span.is_some() {
+        bail!(KIMI_LAYOUT);
+    }
+    Ok(inspection)
+}
+
+pub fn indent_kimi_entry(raw: &str, start: usize, entry: &str) -> String {
+    entry.replace('\n', &format!("\n{}", line_indent_at(raw, start)))
+}
+
+/// Insert a literal block under the deepest existing mapping. When a role
+/// already exists, prepend inside its scalar, keeping every original byte.
+/// Confirm the decoded role before authorizing a write.
+pub fn plan_kimi_insert(raw: &str, entry: &str) -> Result<SpliceInsertPlan> {
+    let doc = kimi_doc(raw)?;
+    let old_role = crate::infect::writer::kimi_role_additional(&doc);
+    let agent = doc.get("agent");
+    let args = agent.and_then(|v| v.get("system_prompt_args"));
+    let role = args.and_then(|v| v.get("ROLE_ADDITIONAL"));
+    let mut at = raw.len();
+    let mut before = String::new();
+    let mut after = "\n".to_string();
+    let indent;
+    if agent.is_none() {
+        if !raw.is_empty() && !raw.ends_with('\n') {
+            before.push('\n');
+        }
+        if doc.get("version").is_none() {
+            before.push_str("version: 1\n");
+        }
+        before.push_str("agent:\n  name: makakoo\n  extend: default\n  system_prompt_args:\n    ROLE_ADDITIONAL: |-\n");
+        indent = "      ".to_string();
+    } else {
+        let key = if role.is_some() {
+            "ROLE_ADDITIONAL:"
+        } else if args.is_some() {
+            "system_prompt_args:"
+        } else {
+            "agent:"
+        };
+        let mut lines = raw.split_inclusive('\n');
+        at = 0;
+        let line = lines
+            .find(|l| {
+                at += l.len();
+                l.trim_start().starts_with(key)
+            })
+            .ok_or_else(|| anyhow!(KIMI_LAYOUT))?;
+        let value = line.trim_start()[key.len()..].trim_start();
+        let spaces = line.len() - line.trim_start().len();
+        let child_indent = lines
+            .find(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
+            .map(|l| l.len() - l.trim_start().len())
+            .filter(|n| *n > spaces)
+            .unwrap_or(spaces + 2);
+        let child = " ".repeat(child_indent);
+        if role.is_some() {
+            if !role.is_some_and(|v| v.is_string()) {
+                bail!(KIMI_LAYOUT);
+            }
+            if value.starts_with('|') {
+                indent = child;
+                if !line.ends_with('\n') {
+                    before.push('\n');
+                }
+                after.push('\n');
+            } else {
+                // A plain scalar can be promoted to a literal without copying
+                // any user bytes into the ledger.
+                at -= value.len();
+                indent = " ".repeat(spaces + 2);
+                before.push_str("|-\n");
+                after = format!("\n\n{indent}");
+            }
+        } else {
+            if !line.ends_with('\n') {
+                before.push('\n');
+            }
+            if args.is_none() {
+                before.push_str(&format!("{child}system_prompt_args:\n"));
+            }
+            let key_indent = if args.is_some() {
+                child
+            } else {
+                format!("{child}  ")
+            };
+            before.push_str(&format!("{key_indent}ROLE_ADDITIONAL: |-\n"));
+            indent = format!("{key_indent}  ");
+        }
+    }
+    before.push_str(&indent);
+    let indented = entry.replace('\n', &format!("\n{indent}"));
+    let plan = splice_markdown(raw, at, &before, &indented, &after);
+    let parsed = kimi_doc(&plan.post_text)?;
+    let new_role = crate::infect::writer::kimi_role_additional(&parsed);
+    if new_role.trim_end() != format!("{entry}\n\n{old_role}").trim_end() {
+        bail!(KIMI_LAYOUT);
+    }
+    Ok(plan)
 }
 
 /// Surgically replace an existing owned Markdown block in place without
@@ -1260,6 +1384,33 @@ mod tests {
             written_at: "2026-12-02T00:00:00Z".into(),
             state: LedgerEntryState::Owned,
         }
+    }
+
+    #[test]
+    fn kimi_role_splice_round_trips_without_reformatting_user_yaml() {
+        let entry = render_memory_markdown_entry("First line.\n\n- A list\n- Another item");
+        for raw in [
+            "",
+            "version: 1\n# user comment\n",
+            "version: 1\nagent:\n  name: user\n  model: user-model\n",
+            "agent:\n    system_prompt_args:\n        OTHER: 123\n",
+            "agent:\n  system_prompt_args:\n    ROLE_ADDITIONAL: existing role",
+            "agent:\n  system_prompt_args:\n    ROLE_ADDITIONAL: |-\n      My role\n  model: test\n",
+        ] {
+            let plan = plan_kimi_insert(raw, &entry).unwrap();
+            let (start, end) = inspect_kimi(&plan.post_text).unwrap().memory_span.unwrap();
+            assert_eq!(indent_kimi_entry(&plan.post_text, start, &entry), plan.post_text[start..end]);
+            let ledger = fake_ledger(Some(raw), &plan, EditKind::MarkdownBlock);
+            assert_eq!(plan_markdown_undo(&plan.post_text, &ledger).unwrap(), UndoPlan::Write(raw.into()));
+            assert!(!ledger.separator_before_bytes.contains("user-model"));
+        }
+        let fresh = plan_kimi_insert("", &entry).unwrap();
+        let ledger = fake_ledger(None, &fresh, EditKind::MarkdownBlock);
+        assert_eq!(
+            plan_markdown_undo(&fresh.post_text, &ledger).unwrap(),
+            UndoPlan::Unlink
+        );
+        assert!(plan_kimi_insert("agent: [", &entry).is_err());
     }
 
     #[test]

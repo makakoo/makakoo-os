@@ -315,3 +315,65 @@ async fn open_check_leaves_a_live_rebuild_alone() {
     assert_eq!(status.index_state, IndexModelState::Rebuilding);
     assert_eq!(status.stale_reason.as_deref(), Some("live"));
 }
+
+#[tokio::test]
+async fn cli_embed_pending_rebuilds_after_backend_change_without_missing_docs() {
+    let r = rig("previous-model", &["first", "second"]).await;
+    let sync = |client: Arc<EmbeddingClient>| {
+        embed_pending_brain(Arc::clone(&r.store), client.clone(), Some(client), 10)
+    };
+    assert_eq!(sync(r.bulk.clone()).await.unwrap(), 2);
+    *r.endpoint.model.lock().unwrap() = "new-model".to_owned();
+    let switched = Arc::new((*r.bulk).clone().with_model("new-alias"));
+    assert_eq!(sync(switched.clone()).await.unwrap(), 2);
+    assert_eq!(
+        vector_models(&r.store),
+        vec![Some("new-model".to_owned()); 2]
+    );
+    assert!(r
+        .store
+        .vector_search_for_model(&[1.; 8], "previous-model", 5)
+        .unwrap()
+        .is_empty());
+    let hits = super::search_brain_hybrid(
+        &r.store,
+        Some(&switched),
+        Some(&switched),
+        &Arc::new(BrainRebuildCoordinator::new()),
+        "unrelated",
+        2,
+    )
+    .await
+    .unwrap();
+    assert_eq!(hits.len(), 2);
+    assert_ne!(hits[0].doc_id, hits[1].doc_id);
+}
+
+#[test]
+fn backend_switch_fences_old_vectors_before_top_up() {
+    let dir = TempDir::new().unwrap();
+    let store = SuperbrainStore::open(&dir.path().join("sb.db")).unwrap();
+    store
+        .write_document("one.md", "first", "page", json!([]))
+        .unwrap();
+    store
+        .store_vector_with_model("one.md", &[1., 0.], "old")
+        .unwrap();
+    store
+        .set_vectors_ready("old", 2, "old", Some("old"))
+        .unwrap();
+    assert!(store.docs_missing_vectors(1).unwrap().is_empty());
+
+    let new = EmbeddingClient::new().with_model("new");
+    let status = store.vector_status_for_sync(&new).unwrap();
+    assert_eq!(status.index_state, IndexModelState::Stale);
+    assert_eq!(
+        status.stale_reason.as_deref(),
+        Some(EMBED_MODEL_CHANGED_REASON)
+    );
+    assert!(store
+        .vector_search_for_model(&[1., 0.], "old", 1)
+        .unwrap()
+        .is_empty());
+    assert_eq!(store.docs_needing_vectors("new", 2, 1).unwrap().len(), 1);
+}

@@ -32,6 +32,7 @@ pub mod docs;
 pub mod docs_mcp;
 pub mod dream;
 pub mod dsh_scaffold;
+pub mod embed;
 pub mod flag;
 pub mod flue_scaffold;
 pub mod handle;
@@ -70,7 +71,8 @@ pub async fn dispatch(cmd: Commands, ctx: &CliContext) -> anyhow::Result<i32> {
         Commands::Mcp { args } => mcp::run(args),
         Commands::DocsMcp { stdio } => docs_mcp::run(stdio).await,
         Commands::Docs { cmd } => docs::run(cmd).await,
-        Commands::Search { query, limit } => search::run(ctx, &query, limit).await,
+        Commands::Embed { cmd } => embed::run(ctx, cmd).await,
+        Commands::Search(args) => search::run(ctx, &args.query, args.limit, args.semantic).await,
         Commands::Query {
             question,
             top_k,

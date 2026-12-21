@@ -1,7 +1,4 @@
-//! CW-4.2 per-host proof matrix for the four bounded memory-only slots:
-//! `codex`, `claude`, `gemini`, and `opencode` (with Decision D15 gating
-//! `codex` as `unsupported` in v1 while preserving its slot resolution and
-//! CW-4.1 undo path).
+//! Memory-only host registry, file ownership, and verification matrix.
 //!
 //! Every test runs against the real compiled `makakoo` binary inside a fresh
 //! temporary `HOME`, `MAKAKOO_HOME`, and `PATH` with all host override env vars
@@ -50,9 +47,8 @@ struct HostCase {
     malformed_content: &'static [u8],
 }
 
-/// Supported v1 shared-memory hosts (Claude Code, Gemini CLI, OpenCode).
-/// Codex is covered explicitly by D15 tests below.
-const SUPPORTED_HOSTS: [HostCase; 3] = [
+/// Representative slots used by the conflict and watchdog fixtures.
+const FIXTURE_HOSTS: [HostCase; 3] = [
     HostCase {
         id: "claude",
         presence_dir: ".claude",
@@ -395,7 +391,6 @@ fn assert_verify_json_contract(parsed: &Value, expected_host_order: &[&str], exp
                     | "revoked"
                     | "revoked-block-present"
                     | "refused"
-                    | "unsupported"
             ),
             "unknown status {status}"
         );
@@ -438,13 +433,207 @@ fn assert_verify_json_contract(parsed: &Value, expected_host_order: &[&str], exp
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// 1. Bounded coverage: ONLY codex, claude, gemini, opencode
+// 1. Validate every requested ID before touching any slot
 // ═══════════════════════════════════════════════════════════════════════════
 
-#[test]
-fn bounded_host_allowlist_refuses_unsupported_hosts_before_touching_files() {
+const MEMORY_SLOTS: &[(&str, &str)] = &[
+    ("claude", ".claude/CLAUDE.md"),
+    ("gemini", ".gemini/GEMINI.md"),
+    ("codex", ".codex/AGENTS.md"),
+    ("opencode", ".config/opencode/opencode.json"),
+    ("vibe", ".vibe/instructions.md"),
+    ("cursor", ".cursor/rules.md"),
+    ("qwen", ".qwen/QWEN.md"),
+    ("pi", ".pi/AGENTS.md"),
+    ("kimi", ".kimi/agents/makakoo/agent.yaml"),
+    ("agy", ".config/future/GUIDE.md"),
+];
+
+fn registry_sandbox() -> Sandbox {
     let sb = Sandbox::new();
-    for h in SUPPORTED_HOSTS {
+    assert_ok(&sb.run(&[
+        "cli",
+        "add",
+        "agy",
+        "--config-dir",
+        ".config/future",
+        "--bootstrap-file",
+        "GUIDE.md",
+        "--no-mcp",
+        "--force",
+    ]));
+
+    sb
+}
+
+#[test]
+fn memory_registry_absence_and_read_only_preview() {
+    let sb = registry_sandbox();
+    let ids: Vec<_> = MEMORY_SLOTS.iter().map(|(id, _)| *id).collect();
+    let all = ids.join(",");
+    let install = ["infect", "--memory-only", "--host", &all];
+    // Even an executable on PATH is not consent to create a configuration directory.
+    for id in &ids {
+        let bin = sb.bin_dir.join(id);
+        fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let absent = sb.snapshot_whole();
+    assert_ok(&sb.run(&install));
+    assert_eq!(sb.snapshot_whole(), absent);
+
+    for &(id, rel) in MEMORY_SLOTS {
+        let config = if id == "kimi" {
+            sb.home.join(".kimi")
+        } else {
+            sb.home.join(rel).parent().unwrap().to_path_buf()
+        };
+        fs::create_dir_all(config).unwrap();
+    }
+    let before = sb.snapshot_whole();
+    let preview = sb.run(&[
+        "infect",
+        "--memory-only",
+        "--host",
+        &all,
+        "--verify",
+        "--json",
+    ]);
+    assert_eq!(preview.status.code(), Some(1));
+    let report: Value = serde_json::from_slice(&preview.stdout).unwrap();
+    assert_verify_json_contract(&report, &ids, false);
+    for (host, &(id, rel)) in report["hosts"].as_array().unwrap().iter().zip(MEMORY_SLOTS) {
+        assert_eq!(
+            host["slotPath"],
+            sb.home.join(rel).to_string_lossy().as_ref()
+        );
+        assert_eq!(host["status"], "missing", "{id}: {host}");
+    }
+    let dry = sb.run(&["infect", "--memory-only", "--host", &all, "--dry-run"]);
+    assert!(!assert_ok(&dry).contains("absent"));
+    assert_eq!(sb.snapshot_whole(), before);
+}
+
+#[test]
+fn memory_registry_install_verify_repeat_and_undo() {
+    let sb = registry_sandbox();
+    let ids: Vec<_> = MEMORY_SLOTS.iter().map(|(id, _)| *id).collect();
+    let all = ids.join(",");
+    let install = ["infect", "--memory-only", "--host", &all];
+    let verify = [
+        "infect",
+        "--memory-only",
+        "--host",
+        &all,
+        "--verify",
+        "--json",
+    ];
+    for (_, rel) in MEMORY_SLOTS {
+        let path = sb.home.join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+    }
+    for existing in [true, false] {
+        let mut previous = Vec::new();
+        for &(host, rel) in MEMORY_SLOTS {
+            let path = sb.home.join(rel);
+            if existing {
+                let content = match host {
+                    "opencode" => "{ \"theme\": \"dark\" }\n",
+                    "kimi" => "# keep comment\nversion: 1\nagent:\n  model: user-model\n  system_prompt_args:\n    ROLE_ADDITIONAL: |-\n      My role\n",
+                    "agy" => "# custom rules",
+                    _ => "# pre-existing\r\nNo final newline",
+                };
+                fs::write(&path, content).unwrap();
+            } else {
+                fs::remove_file(&path).unwrap();
+            }
+            previous.push(fs::read(path).ok());
+        }
+
+        let preview = sb.snapshot_whole();
+        let before = sb.run(&verify);
+        assert_eq!(before.status.code(), Some(1));
+        let v: Value = serde_json::from_slice(&before.stdout).unwrap();
+        assert_verify_json_contract(&v, &ids, false);
+        assert_eq!(sb.snapshot_whole(), preview);
+        assert_ok(&sb.run(&install));
+        let installed = sb.snapshot_whole();
+        let verified = sb.run(&verify);
+        assert_ok(&verified);
+        let v: Value = serde_json::from_slice(&verified.stdout).unwrap();
+        assert_verify_json_contract(&v, &ids, true);
+        for (i, &(id, rel)) in MEMORY_SLOTS.iter().enumerate() {
+            let path = sb.home.join(rel);
+            let host = &v["hosts"][i];
+            assert_eq!(host["slotPath"], path.to_string_lossy().as_ref());
+            assert_eq!(host["status"], "configured", "{id}");
+            assert_eq!(host["upToDate"], true, "{id}");
+            if id != "opencode" {
+                assert_eq!(host["entry"], "block:makakoo:infect-memory");
+                let raw = fs::read_to_string(path).unwrap();
+                assert_eq!(raw.matches("makakoo:infect-memory START").count(), 1);
+                if id == "kimi" {
+                    let yaml: serde_yaml_ng::Value = serde_yaml_ng::from_str(&raw).unwrap();
+                    let role = yaml["agent"]["system_prompt_args"]["ROLE_ADDITIONAL"]
+                        .as_str()
+                        .unwrap();
+                    assert!(role.contains("makakoo:infect-memory START"));
+                    if previous[i].is_some() {
+                        assert!(role.contains("My role"));
+                        assert_eq!(yaml["agent"]["model"], "user-model");
+                    }
+                }
+            }
+        }
+        assert_ok(&sb.run(&install));
+        assert_eq!(
+            sb.snapshot_whole(),
+            installed,
+            "second install must be a no-op"
+        );
+        for (i, &(id, rel)) in MEMORY_SLOTS.iter().enumerate() {
+            assert_ok(&sb.run(&["uninfect", "--memory-only", "--host", id]));
+            assert_eq!(fs::read(sb.home.join(rel)).ok(), previous[i], "{id}");
+        }
+        assert!(!sb.home.join("AGENTS.md").exists());
+    }
+}
+
+#[test]
+fn codex_home_override_is_used_for_missing_install_verify_and_undo() {
+    let sb = Sandbox::new();
+    let dir = sb.outside.join("my-codex");
+    let path = dir.join("AGENTS.md");
+    fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(sb.home.join(".codex")).unwrap();
+    let run = |args: &[&str]| sb.run_with_env(args, &[("CODEX_HOME", &dir)]);
+    let verify = [
+        "infect",
+        "--memory-only",
+        "--verify",
+        "--json",
+        "--host",
+        "codex",
+    ];
+    for status in ["missing", "configured"] {
+        let out = run(&verify);
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_verify_json_contract(&v, &["codex"], status == "configured");
+        assert_eq!(v["hosts"][0]["slotPath"], path.to_string_lossy().as_ref());
+        assert_eq!(v["hosts"][0]["status"], status);
+        assert_ok(&run(&["infect", "--memory-only", "--host", "codex"]));
+    }
+    assert!(path.exists());
+    assert!(!sb.home.join("AGENTS.md").exists());
+    assert!(!sb.home.join(".codex/AGENTS.md").exists());
+    assert_ok(&run(&["uninfect", "--memory-only", "--host", "codex"]));
+    assert!(!path.exists());
+}
+
+#[test]
+fn registry_refuses_unknown_hosts_before_touching_files() {
+    let sb = Sandbox::new();
+    for h in FIXTURE_HOSTS {
         fs::create_dir_all(h.presence_path(&sb.home)).unwrap();
         fs::write(h.slot_path(&sb.home), h.initial_content).unwrap();
     }
@@ -456,12 +645,7 @@ fn bounded_host_allowlist_refuses_unsupported_hosts_before_touching_files() {
     let before = sb.snapshot_whole();
 
     let invalid_invocations: &[&[&str]] = &[
-        &["infect", "--memory-only", "--host", "cursor"],
         &["infect", "--memory-only", "--host", "copilot"],
-        &["infect", "--memory-only", "--host", "vibe"],
-        &["infect", "--memory-only", "--host", "qwen"],
-        &["infect", "--memory-only", "--host", "pi"],
-        &["infect", "--memory-only", "--host", "kimi"],
         &["infect", "--memory-only", "--host", "opencode2"],
         &["infect", "--memory-only", "--host", "claude-code"],
         &["infect", "--memory-only", "--host", "all"],
@@ -472,7 +656,7 @@ fn bounded_host_allowlist_refuses_unsupported_hosts_before_touching_files() {
             "--host",
             "claude",
             "--host",
-            "cursor",
+            "unregistered",
         ],
         &["infect", "--memory-only", "--host", "claude,copilot"],
         &[
@@ -481,7 +665,7 @@ fn bounded_host_allowlist_refuses_unsupported_hosts_before_touching_files() {
             "--verify",
             "--json",
             "--host",
-            "cursor",
+            "unregistered",
         ],
         &[
             "infect",
@@ -493,7 +677,7 @@ fn bounded_host_allowlist_refuses_unsupported_hosts_before_touching_files() {
             "--host",
             "copilot",
         ],
-        &["uninfect", "--memory-only", "--host", "cursor"],
+        &["uninfect", "--memory-only", "--host", "unregistered"],
         &["uninfect", "--memory-only", "--host", "claude,copilot"],
     ];
 
@@ -507,8 +691,7 @@ fn bounded_host_allowlist_refuses_unsupported_hosts_before_touching_files() {
         );
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
-            stderr.contains("unsupported --host")
-                && stderr.contains("codex, claude, gemini, opencode"),
+            stderr.contains("unsupported --host") && stderr.contains("makakoo cli list"),
             "expected clear supported-host error for {:?}, got: {stderr}",
             argv
         );
@@ -527,14 +710,14 @@ fn bounded_host_allowlist_refuses_unsupported_hosts_before_touching_files() {
 
 #[test]
 fn exact_target_resolution_and_opencode_precedence_with_fresh_sandboxes() {
-    // 1. Default targets for the 3 v1 supported hosts + OpenCode real instruction file.
+    // 1. Default targets for the three representative slots + OpenCode real instruction file.
     let sb = Sandbox::new();
-    for h in SUPPORTED_HOSTS {
+    for h in FIXTURE_HOSTS {
         fs::create_dir_all(h.presence_path(&sb.home)).unwrap();
     }
     fs::create_dir_all(sb.home.join(".codex")).unwrap();
-    let wrong_codex_agents = sb.home.join(".codex/AGENTS.md");
-    fs::write(&wrong_codex_agents, "# NOT THE CODEX SLOT\n").unwrap();
+    let unselected_codex_agents = sb.home.join(".codex/AGENTS.md");
+    fs::write(&unselected_codex_agents, "# Unselected Codex slot\n").unwrap();
 
     assert_ok(&sb.run(&[
         "infect",
@@ -594,8 +777,8 @@ fn exact_target_resolution_and_opencode_precedence_with_fresh_sandboxes() {
             .to_string()
     ));
     assert_eq!(
-        fs::read_to_string(&wrong_codex_agents).unwrap(),
-        "# NOT THE CODEX SLOT\n"
+        fs::read_to_string(&unselected_codex_agents).unwrap(),
+        "# Unselected Codex slot\n"
     );
 
     // 2. OpenCode precedence (Triage #9): FRESH sandbox per tier, snapshotting ALL
@@ -702,10 +885,10 @@ fn exact_target_resolution_and_opencode_precedence_with_fresh_sandboxes() {
 
 #[test]
 fn matrix_per_host_isolation_whole_sandbox_snapshot() {
-    for target in SUPPORTED_HOSTS {
+    for target in FIXTURE_HOSTS {
         let sb = Sandbox::new();
 
-        for h in SUPPORTED_HOSTS {
+        for h in FIXTURE_HOSTS {
             fs::create_dir_all(h.presence_path(&sb.home)).unwrap();
             fs::write(h.slot_path(&sb.home), h.initial_content).unwrap();
         }
@@ -793,7 +976,7 @@ fn matrix_per_host_isolation_whole_sandbox_snapshot() {
 
 #[test]
 fn matrix_per_host_conflict() {
-    for target in SUPPORTED_HOSTS {
+    for target in FIXTURE_HOSTS {
         let sb = Sandbox::new();
         fs::create_dir_all(target.presence_path(&sb.home)).unwrap();
         let slot = target.slot_path(&sb.home);
@@ -850,12 +1033,12 @@ fn matrix_per_host_conflict() {
 fn matrix_per_host_repair() {
     assert!(watchdog_script().is_file());
 
-    for (idx, target) in SUPPORTED_HOSTS.iter().enumerate() {
-        let revoked_host = SUPPORTED_HOSTS[(idx + 1) % SUPPORTED_HOSTS.len()];
-        let never_infected = SUPPORTED_HOSTS[(idx + 2) % SUPPORTED_HOSTS.len()];
+    for (idx, target) in FIXTURE_HOSTS.iter().enumerate() {
+        let revoked_host = FIXTURE_HOSTS[(idx + 1) % FIXTURE_HOSTS.len()];
+        let never_infected = FIXTURE_HOSTS[(idx + 2) % FIXTURE_HOSTS.len()];
 
         let sb = Sandbox::new();
-        for h in SUPPORTED_HOSTS {
+        for h in FIXTURE_HOSTS {
             fs::create_dir_all(h.presence_path(&sb.home)).unwrap();
         }
         fs::create_dir_all(sb.makakoo_home.join("data/auto-memory")).unwrap();
@@ -949,12 +1132,12 @@ fn watchdog_never_infers_global_consent_from_bootstrap_file_or_pending_op() {
     // Triage #3 (Codex P1-3):
     // 1. Leftover `bootstrap/global.md` + all scoped hosts revoked -> watchdog
     //    MUST NOT run `infect --global` on never-infected hosts.
-    for revoked_host in SUPPORTED_HOSTS {
+    for revoked_host in FIXTURE_HOSTS {
         let sb = Sandbox::new();
-        for h in SUPPORTED_HOSTS {
+        for h in FIXTURE_HOSTS {
             fs::create_dir_all(h.presence_path(&sb.home)).unwrap();
         }
-        for h in SUPPORTED_HOSTS {
+        for h in FIXTURE_HOSTS {
             if h.id != revoked_host.id {
                 fs::write(h.slot_path(&sb.home), h.initial_content).unwrap();
             }
@@ -1040,7 +1223,7 @@ fn watchdog_never_infers_global_consent_from_bootstrap_file_or_pending_op() {
 
 #[test]
 fn matrix_per_host_undo_byte_exact() {
-    for target in SUPPORTED_HOSTS {
+    for target in FIXTURE_HOSTS {
         let sb = Sandbox::new();
         fs::create_dir_all(target.presence_path(&sb.home)).unwrap();
         let slot = target.slot_path(&sb.home);
@@ -1493,27 +1676,12 @@ fn triage_6_opencode_cw41_migration_and_refcounted_instruction_file_cleanup() {
 }
 
 #[test]
-fn triage_6_codex_d15_unsupported_verify_legacy_and_cw41_undo() {
+fn codex_verify_legacy_and_cw41_undo() {
     let sb = Sandbox::new();
     fs::create_dir_all(sb.home.join(".codex")).unwrap();
     let agents_md = sb.home.join("AGENTS.md");
     let before = sb.snapshot_whole();
 
-    // 1. infect --memory-only --host codex -> unsupported, codex-global-slot-not-loaded, nonzero exit, NO write!
-    let inf = sb.run(&["infect", "--memory-only", "--host", "codex"]);
-    assert_eq!(inf.status.code(), Some(1));
-    let inf_out = String::from_utf8_lossy(&inf.stdout);
-    assert!(
-        inf_out.contains("unsupported") && inf_out.contains("codex-global-slot-not-loaded"),
-        "expected unsupported + codex-global-slot-not-loaded, got:\n{inf_out}"
-    );
-    assert_eq!(
-        sb.snapshot_whole(),
-        before,
-        "codex infect must write NOTHING anywhere in sandbox"
-    );
-
-    // 2. verify --json -> status=unsupported, reason=codex-global-slot-not-loaded, legacyBlockPresent=false.
     let v1 = sb.run(&[
         "infect",
         "--memory-only",
@@ -1526,10 +1694,10 @@ fn triage_6_codex_d15_unsupported_verify_legacy_and_cw41_undo() {
     assert!(v1.stderr.is_empty());
     let v1_json: Value = serde_json::from_slice(&v1.stdout).unwrap();
     assert_verify_json_contract(&v1_json, &["codex"], false);
-    assert_eq!(v1_json["hosts"][0]["status"], "unsupported");
+    assert_eq!(v1_json["hosts"][0]["status"], "missing");
     assert_eq!(
-        v1_json["hosts"][0]["reason"],
-        "codex-global-slot-not-loaded"
+        Path::new(v1_json["hosts"][0]["slotPath"].as_str().unwrap()),
+        sb.home.join(".codex/AGENTS.md")
     );
     assert_eq!(v1_json["hosts"][0]["legacyBlockPresent"], false);
     assert_eq!(sb.snapshot_whole(), before);
@@ -1595,7 +1763,7 @@ fn triage_6_codex_d15_unsupported_verify_legacy_and_cw41_undo() {
     ]);
     let v2_json: Value = serde_json::from_slice(&v2.stdout).unwrap();
     assert_verify_json_contract(&v2_json, &["codex"], false);
-    assert_eq!(v2_json["hosts"][0]["status"], "unsupported");
+    assert_eq!(v2_json["hosts"][0]["status"], "missing");
     assert_eq!(v2_json["hosts"][0]["legacyBlockPresent"], true);
 
     assert_ok(&sb.run(&["uninfect", "--memory-only", "--host", "codex"]));
@@ -1616,14 +1784,14 @@ fn triage_6_codex_d15_unsupported_verify_legacy_and_cw41_undo() {
         "codex",
     ]);
     let v3_json: Value = serde_json::from_slice(&v3.stdout).unwrap();
-    assert_eq!(v3_json["hosts"][0]["status"], "unsupported");
+    assert_eq!(v3_json["hosts"][0]["status"], "revoked");
     assert_eq!(v3_json["hosts"][0]["legacyBlockPresent"], false);
 }
 
 #[test]
 fn triage_7_verify_distinguishes_installed_from_proposed_memory_paths() {
     let sb = Sandbox::new();
-    for h in SUPPORTED_HOSTS {
+    for h in FIXTURE_HOSTS {
         fs::create_dir_all(h.presence_path(&sb.home)).unwrap();
     }
     assert_ok(&sb.run(&[
@@ -1818,7 +1986,7 @@ fn triage_9_memory_paths_canonicalize_symlinked_data_and_brain_dirs() {
 
 #[test]
 fn matrix_per_host_verify_json_all_statuses_and_strictly_readonly() {
-    for target in SUPPORTED_HOSTS {
+    for target in FIXTURE_HOSTS {
         let sb = Sandbox::new();
         fs::create_dir_all(target.presence_path(&sb.home)).unwrap();
         let slot = target.slot_path(&sb.home);
@@ -1957,7 +2125,7 @@ fn matrix_per_host_verify_json_all_statuses_and_strictly_readonly() {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// 9. `--help` documents the bounded hosts, repair, Codex D15, and JSON schema
+// 9. `--help` documents the host registry, repair, CODEX_HOME, and JSON schema
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[test]
@@ -1972,7 +2140,13 @@ fn help_documents_memory_only_verify_json_schema_and_error_envelope() {
         "claude",
         "gemini",
         "opencode",
-        "codex-global-slot-not-loaded",
+        "CODEX_HOME",
+        "vibe",
+        "cursor",
+        "qwen",
+        "pi",
+        "kimi",
+        "cli_hosts.json",
         "memory-instructions.md",
         "slotPath",
         "format",
@@ -1986,7 +2160,6 @@ fn help_documents_memory_only_verify_json_schema_and_error_envelope() {
         "legacyBlockPresent",
         "residualWiring",
         "reason",
-        "unsupported",
         "refused",
         "state-unreadable",
         "state-malformed",
