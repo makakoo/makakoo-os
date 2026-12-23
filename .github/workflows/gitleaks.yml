@@ -26,6 +26,18 @@ jobs:
     steps:
       - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
 
+      - name: No per-lead files inside plugin source
+        # Files about a person or company belong in the user's data folder,
+        # never in plugins-core. Checked by path, not by gitleaks, because
+        # gitleaks skips PDF, Office and empty files. Only the count is
+        # printed: file names can hold personal names and this log is public.
+        run: |
+          count="$(git ls-files -- ':(glob)plugins-core/**/communications/**' | wc -l | tr -d ' ')"
+          if [ "$count" -ne 0 ]; then
+            echo "::error::$count tracked file(s) in a communications/ folder inside plugins-core. Move them to the user's data folder."
+            exit 1
+          fi
+
       - name: Install gitleaks (pinned + checksum-verified)
         env:
           GITLEAKS_VERSION: "8.30.0"
