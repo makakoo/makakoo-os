@@ -8,6 +8,11 @@ Entries are added on every tagged release. The GitHub Release workflow at
 via `generate_release_notes: true` — this file is the curated long-form
 complement, focused on user-visible changes and migration notes.
 
+## [Unreleased]
+
+### Changed
+- `agent-career-manager` no longer ships a `communications/` folder. Per-lead files belong in `$MAKAKOO_HOME/data/career-manager/communications/`, where the scripts already read them, and the scan on every pull request now rejects such a folder inside `plugins-core/`.
+
 ## [0.5.3] - 2026-12-21
 
 ### Fixed

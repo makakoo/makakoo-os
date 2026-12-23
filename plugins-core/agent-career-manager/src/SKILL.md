@@ -34,8 +34,8 @@ Headless browser automation for LinkedIn connection requests. Reads validated le
 ### Inbox Watchdog (`inbox_watchdog.py`)
 Monitors Gmail for client replies, bounce detection, and new inbound leads. Cross-references sender against CRM communications folders.
 
-### Email Communications (`communications/`)
-Per-lead email scripts organized by company. Each subfolder may contain `send_email.py`, `send_reply.py`, or specialized scripts for that lead's communication flow.
+### Email Communications (`$HARVEY_HOME/data/career-manager/communications/`)
+Per-lead files organized by company, in your own data folder. Each subfolder may contain `HISTORY.md`, `send_email.py`, `send_reply.py`, or specialized scripts for that lead's communication flow. Never put lead files in this plugin's source folder: they hold names, emails and phone numbers.
 
 ## Targeting
 

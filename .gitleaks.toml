@@ -24,6 +24,15 @@ title = "makakoo-os gitleaks config"
 [extend]
 useDefault = true
 
+# ─── Per-lead files never ship with a plugin ─────────────────────────────
+# Working files about a person or company belong in the user's own data
+# folder ($MAKAKOO_HOME/data/<plugin>/communications/), not in the plugin
+# source. Path-only rule: any file in such a folder fails the scan.
+[[rules]]
+id = "plugin-communications-folder"
+description = "Per-lead communications file inside plugin source"
+path = '''(^|/)plugins-core/.+/communications/.+'''
+
 # ─── Path allowlist: vendored docs + fixtures ────────────────────────────
 [[allowlists]]
 description = "Third-party reference docs and secret-scrubber test fixtures"
