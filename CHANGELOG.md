@@ -11,7 +11,7 @@ complement, focused on user-visible changes and migration notes.
 ## [Unreleased]
 
 ### Changed
-- `agent-career-manager` no longer ships a `communications/` folder. Per-lead files belong in `$MAKAKOO_HOME/data/career-manager/communications/`, where the scripts already read them, and the scan on every pull request now rejects such a folder inside `plugins-core/`.
+- `agent-career-manager` no longer ships a `communications/` folder. Per-lead files belong in `$HARVEY_HOME/data/career-manager/communications/`, where the scripts already read them. Pull requests to `main` now fail if `plugins-core/` holds such a folder.
 
 ## [0.5.3] - 2026-12-21
 
